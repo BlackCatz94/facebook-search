@@ -6,13 +6,14 @@
   let attempts = 0;
   let finished = false;
 
-  function isExtensionSidePanelFrame() {
+  function shouldRunResolver() {
+    if (!window.location.search.includes(`${RESOLVER_FLAG}=1`)) return false;
     try {
-      if (window.top === window.self) return false;
-      return window.location.search.includes(`${RESOLVER_FLAG}=1`);
+      if (window.top !== window.self) return true;
     } catch {
-      return false;
+      return true;
     }
+    return window.top === window.self;
   }
 
   function isProfileAlbumHref(href) {
@@ -149,7 +150,7 @@
     reportFailure();
   }
 
-  if (isExtensionSidePanelFrame()) {
+  if (shouldRunResolver()) {
     sessionStorage.removeItem('fbSearchHelperPhotosClicked');
 
     if (document.readyState === 'loading') {

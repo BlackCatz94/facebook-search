@@ -7,6 +7,9 @@ import {
   resolveProfilePhotosAlbumUrl,
 } from '../lib/profile-resolver.js';
 import { isHelperPaginationTab } from '../lib/tab-album-pagination.js';
+import { resolveAlbumUrlInHiddenTab, settleTabResolveWaiter } from '../lib/tab-album-resolver.js';
+
+const NO_PROFILE_PHOTOS_MESSAGE = 'No profile photos found for this account.';
 
 const DNR_RULE_ID = 1;
 const REQUEST_TIMEOUT_MS = 75000;
@@ -360,11 +363,11 @@ function buildPanelRestoreMessage(session) {
 
   if (session.status === 'resolving') {
     return {
-      type: MSG.RESOLVE_IN_IFRAME,
-      profileUrl: session.profileUrl,
-      resolveUrl: getPhotosAlbumsPageUrl(session.profileUrl),
+      type: MSG.OPEN_PROFILE_PHOTOS,
       displayName: session.displayName,
+      profileUrl: session.profileUrl,
       requestId: session.requestId,
+      status: 'loading',
       debug: session.debug,
     };
   }
@@ -556,24 +559,46 @@ async function handleOpenProfilePhotos(message, sender) {
     session.profileUrl = resolved.profileUrl;
     session.debug = resolved.debug;
 
+    let preloaded = {};
     if (resolved.needsIframeResolve || !resolved.albumUrl) {
-      clearRequestTimeout(requestId);
-      const panelView = {
-        type: MSG.RESOLVE_IN_IFRAME,
-        profileUrl: resolved.profileUrl,
-        resolveUrl: getPhotosAlbumsPageUrl(resolved.profileUrl),
-        displayName: session.displayName,
-        requestId,
-        debug: resolved.debug,
-      };
-      sendToPanel(panelView);
-      await storeSession({ ...session, status: 'resolving', panelView });
-      scheduleRequestTimeout(requestId, session, resolved.profileUrl);
-      return;
-    }
+      await storeSession({ ...session, status: 'resolving', profileUrl: resolved.profileUrl, debug: resolved.debug });
 
-    session.albumUrl = resolved.albumUrl;
-    await storeSession({ ...session, status: 'loading_photos' });
+      const tabResolved = await resolveAlbumUrlInHiddenTab({
+        profileUrl: resolved.profileUrl,
+        requestId,
+        signal,
+        debug: resolved.debug,
+        onProgress: (progressDebug) => {
+          session.debug = progressDebug;
+          sendDebugToPanel(progressDebug, requestId);
+          storeSession({ ...session, debug: progressDebug, status: 'resolving' }).catch(() => {});
+        },
+      });
+      if (!isActiveRequest(requestId)) return;
+
+      if (!tabResolved.albumUrl) {
+        await failRequest(
+          requestId,
+          session,
+          NO_PROFILE_PHOTOS_MESSAGE,
+          resolved.profileUrl,
+          resolved.debug
+        );
+        return;
+      }
+
+      resolved.albumUrl = tabResolved.albumUrl;
+      session.albumUrl = tabResolved.albumUrl;
+      session.debug = resolved.debug;
+      await storeSession({ ...session, status: 'loading_photos', albumUrl: tabResolved.albumUrl });
+    } else {
+      session.albumUrl = resolved.albumUrl;
+      preloaded = {
+        html: resolved.albumHtml,
+        photos: resolved.preloadedPhotos,
+      };
+      await storeSession({ ...session, status: 'loading_photos' });
+    }
 
     const gridResult = await loadPhotosPrimary(
       resolved.albumUrl,
@@ -582,10 +607,7 @@ async function handleOpenProfilePhotos(message, sender) {
       requestId,
       resolved.debug,
       signal,
-      {
-        html: resolved.albumHtml,
-        photos: resolved.preloadedPhotos,
-      }
+      preloaded
     );
 
     if (!isActiveRequest(requestId) || gridResult === 'stale') return;
@@ -633,6 +655,10 @@ async function handleOpenProfilePhotos(message, sender) {
 }
 
 async function handleResolveFailed(message) {
+  if (settleTabResolveWaiter(message.requestId, { albumUrl: null })) {
+    return;
+  }
+
   const session = await getSession();
   const requestId = message.requestId ?? session?.requestId ?? activeRequestId;
 
@@ -658,6 +684,10 @@ async function handleResolveFailed(message) {
 }
 
 async function handleAlbumFound(message) {
+  if (settleTabResolveWaiter(message.requestId, { albumUrl: message.albumUrl })) {
+    return;
+  }
+
   const session = await getSession();
   const requestId = message.requestId ?? session?.requestId ?? activeRequestId;
 

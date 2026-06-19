@@ -908,7 +908,7 @@
 
       if (i % 3 === 2) clickLoadMore();
 
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      await new Promise((resolve) => setTimeout(resolve, 400));
       const next = collectDomPhotos();
       if (next.length <= photos.length) {
         stableRounds += 1;
@@ -1150,7 +1150,18 @@
 
     let photos = filterPhotoList(initialPhotos);
 
-    await scrollCollectPhotos(maxPhotos, steps, deadlineAt);
+    const hasLegacyPrefetch =
+      Boolean(initialCursor) &&
+      prefetchedDocCandidates.some((candidate) =>
+        /ProfileCometLegacyAlbumGridViewPaginationQuery/i.test(candidate.queryName || '')
+      );
+
+    if (hasLegacyPrefetch) {
+      steps.push('skipped dom scroll warm-up (legacy graphql prefetch ready)');
+    } else {
+      await scrollCollectPhotos(maxPhotos, steps, deadlineAt);
+    }
+
     photos = mergePhotos(photos, collectDomPhotos(), capturedPhotos).slice(0, maxPhotos);
     steps.push(
       `after warm scroll: ${photos.length} photo(s), networkCaptures=${capturedQueries.length}, capturedPhotos=${capturedPhotos.length}`

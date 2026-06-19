@@ -234,6 +234,8 @@ function showLoading() {
   els.fbFrame.src = 'about:blank';
   hideAllViews();
   els.loading.classList.remove('hidden');
+  els.photoCount.textContent = '';
+  els.debugStatus.textContent = 'Loading…';
   startLoadingWatchdog();
 }
 
@@ -245,6 +247,7 @@ function showError(message, url) {
   hideAllViews();
   els.error.classList.remove('hidden');
   els.errorMessage.textContent = message;
+  els.photoCount.textContent = '';
   if (url) state.albumUrl = url;
 }
 
@@ -377,7 +380,9 @@ function handleMessage(message) {
     case MSG.RESOLVE_IN_IFRAME:
       updateHeader(message.displayName);
       state.profileUrl = message.profileUrl;
-      handleResolveInIframe(message);
+      renderDebug(message.debug);
+      els.debugStatus.textContent = 'Resolving…';
+      showLoading();
       break;
 
     case MSG.RESOLVE_FAILED:
