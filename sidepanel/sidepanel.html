@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Facebook Search Helper</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header class="panel-header">
+      <div class="panel-header__info">
+        <img class="panel-header__icon" src="../icons/icon48.png" alt="" />
+        <div>
+          <h1 id="display-name" class="panel-header__title">Profile photos</h1>
+          <p id="photo-count" class="panel-header__subtitle"></p>
+        </div>
+      </div>
+      <button id="debug-toggle-btn" class="icon-btn" title="Toggle debug info" aria-label="Toggle debug info">
+        🐞
+      </button>
+      <button id="open-tab-btn" class="icon-btn" title="Open in new tab" aria-label="Open in new tab">
+        ↗
+      </button>
+    </header>
+
+    <main class="panel-main">
+      <div id="welcome" class="state state--welcome hidden">
+        <h2 class="welcome__title">Facebook Search Helper</h2>
+        <p class="welcome__text">
+          On the people search page, click <strong>Show photo profiles</strong> next to any result
+          to view their current and past profile photos here.
+        </p>
+        <ol class="welcome__steps">
+          <li>Go to Facebook people search</li>
+          <li>Find a person in the results</li>
+          <li>Click <strong>Show photo profiles</strong></li>
+        </ol>
+      </div>
+
+      <div id="loading" class="state state--loading hidden">
+        <div class="spinner"></div>
+        <p>Loading profile photos…</p>
+      </div>
+
+      <div id="error" class="state state--error hidden">
+        <p id="error-message">Could not load photos in panel.</p>
+        <button id="error-open-tab" class="btn btn--primary">Open in new tab</button>
+        <button id="retry-btn" class="btn btn--secondary">Retry</button>
+      </div>
+
+      <div id="grid-view" class="grid-view hidden">
+        <div id="photo-grid" class="photo-grid"></div>
+      </div>
+
+      <div id="iframe-view" class="iframe-view hidden">
+        <iframe
+          id="fb-frame"
+          title="Facebook profile photos"
+          allow="fullscreen"
+          referrerpolicy="no-referrer-when-downgrade"
+        ></iframe>
+      </div>
+    </main>
+
+    <footer id="debug-panel" class="debug-panel">
+      <div class="debug-panel__header">
+        <strong>Debug info</strong>
+        <span id="debug-status" class="debug-panel__status">Waiting for action…</span>
+      </div>
+      <pre id="debug-content" class="debug-panel__content">Click "Show photo profiles" on a search result to see resolved URLs here.</pre>
+    </footer>
+
+    <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true">
+      <button id="lightbox-close" class="lightbox__close" aria-label="Close">×</button>
+      <img id="lightbox-img" class="lightbox__img" alt="" />
+    </div>
+
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>
