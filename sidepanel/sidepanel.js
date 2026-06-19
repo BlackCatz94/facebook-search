@@ -10,9 +10,11 @@ const MSG = {
   GET_SESSION: 'GET_SESSION',
   SHOW_WELCOME: 'SHOW_WELCOME',
   DEBUG_INFO: 'DEBUG_INFO',
+  RESET_EXTENSION: 'RESET_EXTENSION',
 };
 
 const IFRAME_TIMEOUT_MS = 8000;
+const LOADING_WATCHDOG_MS = 40000;
 
 const els = {
   displayName: document.getElementById('display-name'),
@@ -26,6 +28,7 @@ const els = {
   iframeView: document.getElementById('iframe-view'),
   fbFrame: document.getElementById('fb-frame'),
   openTabBtn: document.getElementById('open-tab-btn'),
+  resetBtn: document.getElementById('reset-btn'),
   debugToggleBtn: document.getElementById('debug-toggle-btn'),
   debugStatus: document.getElementById('debug-status'),
   errorOpenTab: document.getElementById('error-open-tab'),
@@ -44,9 +47,19 @@ const state = {
   iframeTimer: null,
   resolveMode: false,
   requestId: 0,
+  loadingWatchdog: null,
 };
 
+let lastHandledMessageKey = '';
+
 function shouldHandle(message) {
+  if (
+    message.type === MSG.RESET_EXTENSION ||
+    message.type === MSG.SHOW_WELCOME ||
+    message.type === MSG.OPEN_PROFILE_PHOTOS
+  ) {
+    return true;
+  }
   if (message.requestId == null) return true;
   return message.requestId >= state.requestId;
 }
@@ -61,6 +74,8 @@ let panelPort = null;
 let panelPortConnected = false;
 
 function connectPanelPort() {
+  if (panelPortConnected && panelPort) return;
+
   try {
     panelPort = chrome.runtime.connect({ name: 'sidepanel' });
     panelPortConnected = true;
@@ -81,10 +96,62 @@ function connectPanelPort() {
 }
 
 chrome.runtime.onMessage.addListener((message) => {
-  if (panelPortConnected) return false;
   handleMessage(message);
   return false;
 });
+
+function clearLoadingWatchdog() {
+  if (state.loadingWatchdog) {
+    window.clearTimeout(state.loadingWatchdog);
+    state.loadingWatchdog = null;
+  }
+}
+
+function startLoadingWatchdog() {
+  clearLoadingWatchdog();
+  const expectedRequestId = state.requestId;
+
+  state.loadingWatchdog = window.setTimeout(() => {
+    if (state.requestId !== expectedRequestId) return;
+    if (els.loading.classList.contains('hidden')) return;
+
+    showError(
+      'Loading timed out. Click Retry or choose another profile.',
+      state.profileUrl
+    );
+  }, LOADING_WATCHDOG_MS);
+}
+
+function resetPanelState(message, requestId) {
+  clearIframeTimer();
+  clearLoadingWatchdog();
+  closeLightbox();
+
+  state.resolveMode = false;
+  state.profileUrl = null;
+  state.albumUrl = null;
+  state.displayName = 'Profile photos';
+  if (requestId != null) {
+    state.requestId = requestId;
+  }
+
+  els.photoGrid.innerHTML = '';
+  els.fbFrame.src = 'about:blank';
+  els.photoCount.textContent = 'Waiting for a search result';
+  els.displayName.textContent = 'Facebook Search Helper';
+  els.debugContent.textContent =
+    'Extension reset. Click "Show photo profiles" on a search result to start again.';
+
+  hideAllViews();
+  els.welcome.classList.remove('hidden');
+
+  if (message) {
+    els.debugStatus.textContent = message;
+    els.debugPanel.classList.remove('is-collapsed');
+  } else {
+    els.debugStatus.textContent = 'Ready';
+  }
+}
 
 function hideAllViews() {
   els.loading.classList.add('hidden');
@@ -125,6 +192,7 @@ function renderDebug(debug) {
 
 function showWelcome() {
   clearIframeTimer();
+  clearLoadingWatchdog();
   hideAllViews();
   els.welcome.classList.remove('hidden');
   els.displayName.textContent = 'Facebook Search Helper';
@@ -137,10 +205,12 @@ function showLoading() {
   els.fbFrame.src = 'about:blank';
   hideAllViews();
   els.loading.classList.remove('hidden');
+  startLoadingWatchdog();
 }
 
 function showError(message, url) {
   clearIframeTimer();
+  clearLoadingWatchdog();
   state.resolveMode = false;
   hideAllViews();
   els.error.classList.remove('hidden');
@@ -150,6 +220,7 @@ function showError(message, url) {
 
 function showGrid(photos) {
   clearIframeTimer();
+  clearLoadingWatchdog();
   state.resolveMode = false;
   hideAllViews();
   els.gridView.classList.remove('hidden');
@@ -175,6 +246,7 @@ function showGrid(photos) {
 
 function showIframe(albumUrl, options = {}) {
   clearIframeTimer();
+  clearLoadingWatchdog();
   hideAllViews();
   els.iframeView.classList.remove('hidden');
   state.albumUrl = albumUrl;
@@ -235,6 +307,12 @@ function handleResolveInIframe(message) {
 }
 
 function handleMessage(message) {
+  if (message.type !== MSG.DEBUG_INFO) {
+    const dedupeKey = `${message.type}:${message.requestId ?? 'none'}`;
+    if (dedupeKey === lastHandledMessageKey) return;
+    lastHandledMessageKey = dedupeKey;
+  }
+
   if (!shouldHandle(message)) return;
   markRequest(message);
 
@@ -289,6 +367,11 @@ function handleMessage(message) {
       showWelcome();
       break;
 
+    case MSG.RESET_EXTENSION:
+      lastHandledMessageKey = '';
+      resetPanelState(message.message, message.requestId);
+      break;
+
     default:
       break;
   }
@@ -311,6 +394,30 @@ els.openTabBtn.addEventListener('click', () => {
 
 els.debugToggleBtn.addEventListener('click', () => {
   els.debugPanel.classList.toggle('is-collapsed');
+});
+els.resetBtn.addEventListener('click', () => {
+  lastHandledMessageKey = '';
+  resetPanelState(null, state.requestId + 1);
+
+  const notifyReset = () => {
+    if (panelPortConnected && panelPort) {
+      panelPort.postMessage({ type: MSG.RESET_EXTENSION });
+      return;
+    }
+
+    chrome.runtime.sendMessage({ type: MSG.RESET_EXTENSION }, (response) => {
+      if (chrome.runtime.lastError) {
+        console.warn('[FB Search Helper]', chrome.runtime.lastError.message);
+        return;
+      }
+
+      if (response?.requestId != null) {
+        state.requestId = response.requestId;
+      }
+    });
+  };
+
+  notifyReset();
 });
 els.errorOpenTab.addEventListener('click', () => openInTab(state.albumUrl || state.profileUrl));
 els.retryBtn.addEventListener('click', () => {

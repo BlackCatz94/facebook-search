@@ -8,9 +8,22 @@ import {
 } from '../lib/profile-resolver.js';
 
 const DNR_RULE_ID = 1;
+const REQUEST_TIMEOUT_MS = 35000;
 let panelPort = null;
 let lastPanelMessage = null;
 let activeRequestId = 0;
+let currentRequestAbort = null;
+const requestTimeouts = new Map();
+
+const PANEL_STATE_MESSAGE_TYPES = new Set([
+  MSG.OPEN_PROFILE_PHOTOS,
+  MSG.PHOTOS_LOADED,
+  MSG.LOAD_ALBUM,
+  MSG.RESOLVE_IN_IFRAME,
+  MSG.RESOLVE_FAILED,
+  MSG.SHOW_WELCOME,
+  MSG.RESET_EXTENSION,
+]);
 
 function isPeopleSearchUrl(url) {
   if (!url) return false;
@@ -67,6 +80,26 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   }
 });
 
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  handleTabContextChange(tabId).catch((error) => {
+    console.warn('[FB Search Helper] handleTabContextChange failed:', error);
+  });
+});
+
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  if (!changeInfo.url) return;
+
+  const session = await getSession();
+  if (!session?.tabId || tabId !== session.tabId) return;
+  if (!isInProgressSessionStatus(session.status)) return;
+  if (isPeopleSearchUrl(tab.url)) return;
+
+  await resetExtensionState({
+    panelMessage:
+      'Loading was cancelled because the search tab navigated away. Click Show photo profiles again.',
+  });
+});
+
 chrome.action.onClicked.addListener(async (tab) => {
   if (!tab.id) return;
 
@@ -107,13 +140,14 @@ async function registerIframeRules() {
   }
 }
 
-function sendToPanel(message) {
-  lastPanelMessage = message;
+function sendToPanel(message, { trackState = true } = {}) {
+  if (trackState && PANEL_STATE_MESSAGE_TYPES.has(message.type)) {
+    lastPanelMessage = message;
+  }
 
   if (panelPort) {
     try {
       panelPort.postMessage(message);
-      return true;
     } catch (error) {
       console.warn('[FB Search Helper] panel port post failed:', error);
       panelPort = null;
@@ -121,11 +155,117 @@ function sendToPanel(message) {
   }
 
   chrome.runtime.sendMessage(message).catch(() => {});
-  return false;
 }
 
 function isActiveRequest(requestId) {
   return requestId === activeRequestId;
+}
+
+function isFetchTimeoutError(error) {
+  return error?.name === 'TimeoutError';
+}
+
+function beginRequest() {
+  for (const [id, timeoutId] of requestTimeouts.entries()) {
+    clearTimeout(timeoutId);
+    requestTimeouts.delete(id);
+  }
+
+  if (currentRequestAbort) {
+    currentRequestAbort.abort();
+  }
+
+  currentRequestAbort = new AbortController();
+  return currentRequestAbort.signal;
+}
+
+function clearRequestTimeout(requestId) {
+  const timeoutId = requestTimeouts.get(requestId);
+  if (timeoutId != null) {
+    clearTimeout(timeoutId);
+    requestTimeouts.delete(requestId);
+  }
+}
+
+async function failRequest(requestId, session, error, profileUrl, debug) {
+  if (!isActiveRequest(requestId)) return;
+
+  clearRequestTimeout(requestId);
+
+  sendToPanel({
+    type: MSG.RESOLVE_FAILED,
+    error: error || 'Could not load profile photos',
+    profileUrl: profileUrl || session?.profileUrl,
+    displayName: session?.displayName || 'Profile',
+    requestId,
+    debug: debug || session?.debug,
+  });
+
+  await storeSession({
+    ...session,
+    status: 'failed',
+    profileUrl: profileUrl || session?.profileUrl,
+    requestId,
+  });
+}
+
+function scheduleRequestTimeout(requestId, session, profileUrl) {
+  clearRequestTimeout(requestId);
+
+  const timeoutId = setTimeout(() => {
+    requestTimeouts.delete(requestId);
+    if (!isActiveRequest(requestId)) return;
+
+    currentRequestAbort?.abort();
+    failRequest(
+      requestId,
+      session,
+      'Request timed out. Check your connection and try again.',
+      profileUrl,
+      session?.debug
+    );
+  }, REQUEST_TIMEOUT_MS);
+
+  requestTimeouts.set(requestId, timeoutId);
+}
+
+async function resetExtensionState({ notifyPanel = true, panelMessage = null } = {}) {
+  const requestId = ++activeRequestId;
+
+  beginRequest();
+
+  for (const [id, timeoutId] of requestTimeouts.entries()) {
+    clearTimeout(timeoutId);
+    requestTimeouts.delete(id);
+  }
+
+  await chrome.storage.session.remove('fbSearchHelperSession');
+  lastPanelMessage = null;
+
+  if (notifyPanel) {
+    sendToPanel({
+      type: MSG.RESET_EXTENSION,
+      requestId,
+      message: panelMessage,
+    });
+  }
+
+  return requestId;
+}
+
+function isInProgressSessionStatus(status) {
+  return status === 'loading' || status === 'loading_photos' || status === 'resolving';
+}
+
+async function handleTabContextChange(activeTabId) {
+  const session = await getSession();
+  if (!session?.tabId || !isInProgressSessionStatus(session.status)) return;
+  if (activeTabId === session.tabId) return;
+
+  await resetExtensionState({
+    panelMessage:
+      'Loading was cancelled because you switched tabs. Click Show photo profiles again.',
+  });
 }
 
 async function storeSession(data) {
@@ -139,16 +279,57 @@ async function getSession() {
 
 function sendDebugToPanel(debug, requestId) {
   if (!debug) return;
-  sendToPanel({
-    type: MSG.DEBUG_INFO,
-    debug,
-    requestId,
-  });
+  sendToPanel(
+    {
+      type: MSG.DEBUG_INFO,
+      debug,
+      requestId,
+    },
+    { trackState: false }
+  );
 }
 
-async function loadPhotosPrimary(albumUrl, displayName, profileUrl, requestId, debug) {
+function buildPanelRestoreMessage(session) {
+  if (!session?.requestId) return null;
+
+  if (
+    lastPanelMessage &&
+    lastPanelMessage.requestId === session.requestId &&
+    PANEL_STATE_MESSAGE_TYPES.has(lastPanelMessage.type) &&
+    lastPanelMessage.type !== MSG.RESET_EXTENSION &&
+    lastPanelMessage.type !== MSG.SHOW_WELCOME
+  ) {
+    return lastPanelMessage;
+  }
+
+  if (session.status === 'resolving') {
+    return {
+      type: MSG.RESOLVE_IN_IFRAME,
+      profileUrl: session.profileUrl,
+      resolveUrl: getPhotosAlbumsPageUrl(session.profileUrl),
+      displayName: session.displayName,
+      requestId: session.requestId,
+      debug: session.debug,
+    };
+  }
+
+  if (isInProgressSessionStatus(session.status)) {
+    return {
+      type: MSG.OPEN_PROFILE_PHOTOS,
+      displayName: session.displayName,
+      profileUrl: session.profileUrl,
+      requestId: session.requestId,
+      status: 'loading',
+      debug: session.debug,
+    };
+  }
+
+  return null;
+}
+
+async function loadPhotosPrimary(albumUrl, displayName, profileUrl, requestId, debug, signal) {
   try {
-    const html = await fetchAlbumHtml(albumUrl, profileUrl);
+    const html = await fetchAlbumHtml(albumUrl, profileUrl, { signal });
     if (!isActiveRequest(requestId)) return 'stale';
 
     if (!isProfilePicturesAlbumHtml(html)) {
@@ -162,6 +343,7 @@ async function loadPhotosPrimary(albumUrl, displayName, profileUrl, requestId, d
     sendDebugToPanel(debug, requestId);
 
     if (photos.length > 0) {
+      clearRequestTimeout(requestId);
       sendToPanel({
         type: MSG.PHOTOS_LOADED,
         photos,
@@ -171,9 +353,22 @@ async function loadPhotosPrimary(albumUrl, displayName, profileUrl, requestId, d
         requestId,
         debug,
       });
+      const existing = await getSession();
+      if (!isActiveRequest(requestId)) return 'stale';
+      await storeSession({
+        ...existing,
+        profileUrl,
+        displayName,
+        albumUrl,
+        requestId,
+        status: 'complete',
+      });
       return true;
     }
   } catch (error) {
+    if (!isActiveRequest(requestId)) return 'stale';
+    if (error?.name === 'AbortError') return 'stale';
+    if (isFetchTimeoutError(error)) return 'timeout';
     debug?.steps?.push(`grid load error: ${error.message}`);
     sendDebugToPanel(debug, requestId);
     console.warn('[FB Search Helper] Primary grid parse failed:', error);
@@ -183,16 +378,31 @@ async function loadPhotosPrimary(albumUrl, displayName, profileUrl, requestId, d
 }
 
 async function resolveTabId(sender, existingSession) {
-  if (sender.tab?.id) return sender.tab.id;
-  if (existingSession?.tabId) return existingSession.tabId;
+  if (sender.tab?.id) {
+    try {
+      const tab = sender.tab.url ? sender.tab : await chrome.tabs.get(sender.tab.id);
+      if (isPeopleSearchUrl(tab.url)) return sender.tab.id;
+    } catch {
+      // Fall through to other strategies.
+    }
+  }
+
+  if (existingSession?.tabId) {
+    try {
+      const tab = await chrome.tabs.get(existingSession.tabId);
+      if (isPeopleSearchUrl(tab.url)) return tab.id;
+    } catch {
+      // Session tab was closed.
+    }
+  }
 
   const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (activeTab?.id && isPeopleSearchUrl(activeTab.url)) {
     return activeTab.id;
   }
 
-  const searchTabs = await chrome.tabs.query({ url: '*://*.facebook.com/search/people*' });
-  return searchTabs[0]?.id;
+  const facebookTabs = await chrome.tabs.query({ url: '*://*.facebook.com/*' });
+  return facebookTabs.find((tab) => isPeopleSearchUrl(tab.url))?.id;
 }
 
 function openSidePanelImmediately(tabId) {
@@ -208,22 +418,11 @@ function openSidePanelImmediately(tabId) {
 async function handleOpenProfilePhotos(message, sender) {
   const { profileUrl, displayName } = message;
   const requestId = ++activeRequestId;
+  const signal = beginRequest();
   const existingSession = await getSession();
   const tabId = await resolveTabId(sender, existingSession);
 
   if (!profileUrl) return;
-
-  if (!tabId) {
-    sendToPanel({
-      type: MSG.RESOLVE_FAILED,
-      error:
-        'Could not find the Facebook search tab. Open a people search page and try again.',
-      profileUrl,
-      displayName: displayName || existingSession?.displayName || 'Profile',
-      requestId,
-    });
-    return;
-  }
 
   const session = {
     profileUrl,
@@ -234,19 +433,32 @@ async function handleOpenProfilePhotos(message, sender) {
     status: 'loading',
   };
 
-  await storeSession(session);
-
-  sendToPanel({
-    type: MSG.OPEN_PROFILE_PHOTOS,
-    displayName: session.displayName,
-    profileUrl,
-    requestId,
-    status: 'loading',
-    debug: { profileUrl, steps: ['clicked Show photo profiles'] },
-  });
+  if (!tabId) {
+    await failRequest(
+      requestId,
+      session,
+      'Could not find the Facebook search tab. Open a people search page and try again.',
+      profileUrl
+    );
+    return;
+  }
 
   try {
-    const resolved = await resolveProfilePhotosAlbumUrl(profileUrl);
+    await enableSidePanelForTab(tabId);
+    await storeSession(session);
+
+    sendToPanel({
+      type: MSG.OPEN_PROFILE_PHOTOS,
+      displayName: session.displayName,
+      profileUrl,
+      requestId,
+      status: 'loading',
+      debug: { profileUrl, steps: ['clicked Show photo profiles'] },
+    });
+
+    scheduleRequestTimeout(requestId, session, profileUrl);
+
+    const resolved = await resolveProfilePhotosAlbumUrl(profileUrl, { signal });
     if (!isActiveRequest(requestId)) return;
 
     sendDebugToPanel(resolved.debug, requestId);
@@ -255,6 +467,7 @@ async function handleOpenProfilePhotos(message, sender) {
     session.debug = resolved.debug;
 
     if (resolved.needsIframeResolve || !resolved.albumUrl) {
+      clearRequestTimeout(requestId);
       sendToPanel({
         type: MSG.RESOLVE_IN_IFRAME,
         profileUrl: resolved.profileUrl,
@@ -264,6 +477,7 @@ async function handleOpenProfilePhotos(message, sender) {
         debug: resolved.debug,
       });
       await storeSession({ ...session, status: 'resolving' });
+      scheduleRequestTimeout(requestId, session, resolved.profileUrl);
       return;
     }
 
@@ -275,15 +489,28 @@ async function handleOpenProfilePhotos(message, sender) {
       session.displayName,
       resolved.profileUrl,
       requestId,
-      resolved.debug
+      resolved.debug,
+      signal
     );
 
-    if (!isActiveRequest(requestId)) return;
+    if (!isActiveRequest(requestId) || gridResult === 'stale') return;
+
+    if (gridResult === 'timeout') {
+      await failRequest(
+        requestId,
+        session,
+        'Loading timed out. Check your connection and try again.',
+        resolved.profileUrl,
+        resolved.debug
+      );
+      return;
+    }
 
     if (gridResult === true) {
       return;
     }
 
+    clearRequestTimeout(requestId);
     sendToPanel({
       type: MSG.LOAD_ALBUM,
       albumUrl: resolved.albumUrl,
@@ -293,18 +520,19 @@ async function handleOpenProfilePhotos(message, sender) {
       requestId,
       debug: resolved.debug,
     });
+    await storeSession({ ...session, status: 'iframe' });
   } catch (error) {
     if (!isActiveRequest(requestId)) return;
+    if (error?.name === 'AbortError') return;
 
     console.error('[FB Search Helper] Failed to resolve profile photos:', error);
-    sendToPanel({
-      type: MSG.RESOLVE_FAILED,
-      error: error.message || 'Could not load profile photos',
-      profileUrl,
-      displayName: session.displayName,
+    await failRequest(
       requestId,
-      debug: session.debug,
-    });
+      session,
+      error.message || 'Could not load profile photos',
+      profileUrl,
+      session.debug
+    );
   }
 }
 
@@ -313,6 +541,8 @@ async function handleResolveFailed(message) {
   const requestId = message.requestId ?? session?.requestId ?? activeRequestId;
 
   if (!isActiveRequest(requestId)) return;
+
+  clearRequestTimeout(requestId);
 
   sendToPanel({
     type: MSG.RESOLVE_FAILED,
@@ -357,15 +587,28 @@ async function handleAlbumFound(message) {
     displayName,
     profileUrl,
     requestId,
-    session?.debug
+    session?.debug,
+    currentRequestAbort?.signal
   );
 
-  if (!isActiveRequest(requestId)) return;
+  if (!isActiveRequest(requestId) || gridResult === 'stale') return;
+
+  if (gridResult === 'timeout') {
+    await failRequest(
+      requestId,
+      session,
+      'Loading timed out. Check your connection and try again.',
+      profileUrl,
+      session?.debug
+    );
+    return;
+  }
 
   if (gridResult === true) {
     return;
   }
 
+  clearRequestTimeout(requestId);
   sendToPanel({
     type: MSG.LOAD_ALBUM,
     albumUrl,
@@ -373,6 +616,14 @@ async function handleAlbumFound(message) {
     profileUrl,
     mode: 'iframe',
     requestId,
+  });
+  await storeSession({
+    ...session,
+    albumUrl,
+    profileUrl,
+    displayName,
+    requestId,
+    status: 'iframe',
   });
 }
 
@@ -388,33 +639,10 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onMessage.addListener(async (message) => {
     if (message.type === MSG.PANEL_READY) {
       const session = await getSession();
+      const restoreMessage = buildPanelRestoreMessage(session);
 
-      if (
-        lastPanelMessage &&
-        lastPanelMessage.requestId === session?.requestId
-      ) {
-        port.postMessage(lastPanelMessage);
-        return;
-      }
-
-      if (session?.status === 'resolving') {
-        port.postMessage({
-          type: MSG.RESOLVE_IN_IFRAME,
-          profileUrl: session.profileUrl,
-          displayName: session.displayName,
-          requestId: session.requestId,
-        });
-        return;
-      }
-
-      if (session?.status === 'loading' || session?.status === 'loading_photos') {
-        port.postMessage({
-          type: MSG.OPEN_PROFILE_PHOTOS,
-          displayName: session.displayName,
-          profileUrl: session.profileUrl,
-          requestId: session.requestId,
-          status: 'loading',
-        });
+      if (restoreMessage) {
+        port.postMessage(restoreMessage);
         return;
       }
 
@@ -424,6 +652,14 @@ chrome.runtime.onConnect.addListener((port) => {
     if (message.type === MSG.GET_SESSION) {
       const session = await getSession();
       port.postMessage({ type: MSG.GET_SESSION, session });
+    }
+
+    if (message.type === MSG.RESET_EXTENSION) {
+      await resetExtensionState({ notifyPanel: false });
+      port.postMessage({
+        type: MSG.RESET_EXTENSION,
+        requestId: activeRequestId,
+      });
     }
   });
 });
@@ -435,21 +671,40 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       openSidePanelImmediately(tabId);
     }
 
-    handleOpenProfilePhotos(message, sender);
-    sendResponse({ ok: true });
+    handleOpenProfilePhotos(message, sender).catch((error) => {
+      console.error('[FB Search Helper] handleOpenProfilePhotos failed:', error);
+    });
+    sendResponse({ ok: true, requestId: activeRequestId });
     return false;
   }
 
   if (message.type === MSG.ALBUM_FOUND) {
-    handleAlbumFound(message);
+    handleAlbumFound(message).catch((error) => {
+      console.error('[FB Search Helper] handleAlbumFound failed:', error);
+    });
     sendResponse({ ok: true });
     return false;
   }
 
   if (message.type === MSG.RESOLVE_FAILED) {
-    handleResolveFailed(message);
+    handleResolveFailed(message).catch((error) => {
+      console.error('[FB Search Helper] handleResolveFailed failed:', error);
+    });
     sendResponse({ ok: true });
     return false;
+  }
+
+  if (message.type === MSG.RESET_EXTENSION) {
+    resetExtensionState({ notifyPanel: false })
+      .then((requestId) => {
+        sendToPanel({ type: MSG.RESET_EXTENSION, requestId });
+        sendResponse({ ok: true, requestId });
+      })
+      .catch((error) => {
+        console.error('[FB Search Helper] resetExtensionState failed:', error);
+        sendResponse({ ok: false, error: error.message });
+      });
+    return true;
   }
 
   return false;
