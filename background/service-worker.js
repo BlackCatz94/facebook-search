@@ -1,14 +1,15 @@
 import { MSG } from '../lib/messaging.js';
-import { isProfilePicturesAlbumHtml } from '../lib/photo-parser.js';
+import { isProfilePicturesAlbumHtml, isProfilePhotosPageUrl } from '../lib/photo-parser.js';
 import {
   fetchAlbumHtml,
   getPhotosAlbumsPageUrl,
   parseAlbumPhotos,
   resolveProfilePhotosAlbumUrl,
 } from '../lib/profile-resolver.js';
+import { isHelperPaginationTab } from '../lib/tab-album-pagination.js';
 
 const DNR_RULE_ID = 1;
-const REQUEST_TIMEOUT_MS = 35000;
+const REQUEST_TIMEOUT_MS = 75000;
 let panelPort = null;
 let lastPanelMessage = null;
 let activeRequestId = 0;
@@ -88,6 +89,7 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (!changeInfo.url) return;
+  if (isHelperPaginationTab(tabId)) return;
 
   const session = await getSession();
   if (!session?.tabId || tabId !== session.tabId) return;
@@ -192,20 +194,26 @@ async function failRequest(requestId, session, error, profileUrl, debug) {
 
   clearRequestTimeout(requestId);
 
-  sendToPanel({
+  const errorMessage = error || 'Could not load profile photos';
+  const panelView = {
     type: MSG.RESOLVE_FAILED,
-    error: error || 'Could not load profile photos',
+    error: errorMessage,
     profileUrl: profileUrl || session?.profileUrl,
     displayName: session?.displayName || 'Profile',
     requestId,
     debug: debug || session?.debug,
-  });
+  };
+
+  sendToPanel(panelView);
 
   await storeSession({
     ...session,
     status: 'failed',
     profileUrl: profileUrl || session?.profileUrl,
     requestId,
+    error: errorMessage,
+    debug: debug || session?.debug,
+    panelView,
   });
 }
 
@@ -258,6 +266,8 @@ function isInProgressSessionStatus(status) {
 }
 
 async function handleTabContextChange(activeTabId) {
+  if (isHelperPaginationTab(activeTabId)) return;
+
   const session = await getSession();
   if (!session?.tabId || !isInProgressSessionStatus(session.status)) return;
   if (activeTabId === session.tabId) return;
@@ -293,6 +303,17 @@ function buildPanelRestoreMessage(session) {
   if (!session?.requestId) return null;
 
   if (
+    session.panelView?.type &&
+    session.panelView.type !== MSG.RESET_EXTENSION &&
+    session.panelView.type !== MSG.SHOW_WELCOME
+  ) {
+    return {
+      ...session.panelView,
+      requestId: session.requestId,
+    };
+  }
+
+  if (
     lastPanelMessage &&
     lastPanelMessage.requestId === session.requestId &&
     PANEL_STATE_MESSAGE_TYPES.has(lastPanelMessage.type) &&
@@ -300,6 +321,41 @@ function buildPanelRestoreMessage(session) {
     lastPanelMessage.type !== MSG.SHOW_WELCOME
   ) {
     return lastPanelMessage;
+  }
+
+  if (session.status === 'complete' && Array.isArray(session.photos) && session.photos.length > 0) {
+    return {
+      type: MSG.PHOTOS_LOADED,
+      photos: session.photos,
+      displayName: session.displayName,
+      albumUrl: session.albumUrl,
+      profileUrl: session.profileUrl,
+      requestId: session.requestId,
+      debug: session.debug,
+    };
+  }
+
+  if (session.status === 'iframe' && session.albumUrl) {
+    return {
+      type: MSG.LOAD_ALBUM,
+      albumUrl: session.albumUrl,
+      displayName: session.displayName,
+      profileUrl: session.profileUrl,
+      requestId: session.requestId,
+      debug: session.debug,
+      mode: 'iframe',
+    };
+  }
+
+  if (session.status === 'failed') {
+    return {
+      type: MSG.RESOLVE_FAILED,
+      error: session.error || 'Could not load profile photos',
+      profileUrl: session.profileUrl,
+      displayName: session.displayName,
+      requestId: session.requestId,
+      debug: session.debug,
+    };
   }
 
   if (session.status === 'resolving') {
@@ -327,24 +383,47 @@ function buildPanelRestoreMessage(session) {
   return null;
 }
 
-async function loadPhotosPrimary(albumUrl, displayName, profileUrl, requestId, debug, signal) {
+async function loadPhotosPrimary(
+  albumUrl,
+  displayName,
+  profileUrl,
+  requestId,
+  debug,
+  signal,
+  preloaded = {}
+) {
+  const loadStartedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
   try {
-    const html = await fetchAlbumHtml(albumUrl, profileUrl, { signal });
+    let html = preloaded.html || null;
+    let photos = preloaded.photos || null;
+
+    if (!html) {
+      html = await fetchAlbumHtml(albumUrl, profileUrl, { signal });
+    }
     if (!isActiveRequest(requestId)) return 'stale';
 
-    if (!isProfilePicturesAlbumHtml(html)) {
+    if (!isProfilePicturesAlbumHtml(html) && !isProfilePhotosPageUrl(albumUrl) && !(photos?.length > 0)) {
       debug?.steps?.push('grid load rejected: album HTML is not profile pictures');
       sendDebugToPanel(debug, requestId);
       return false;
     }
 
-    const photos = parseAlbumPhotos(html);
-    debug?.steps?.push(`grid parsed ${photos.length} photo(s) from ${albumUrl}`);
+    if (!photos) {
+      photos = parseAlbumPhotos(html);
+    }
+
+    const elapsed = Math.round(
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) - loadStartedAt
+    );
+    debug?.steps?.push(
+      `grid parsed ${photos.length} photo(s) from ${albumUrl}${preloaded.html ? ' (cached html)' : ''} (${elapsed}ms)`
+    );
     sendDebugToPanel(debug, requestId);
 
     if (photos.length > 0) {
       clearRequestTimeout(requestId);
-      sendToPanel({
+      const panelView = {
         type: MSG.PHOTOS_LOADED,
         photos,
         displayName,
@@ -352,7 +431,8 @@ async function loadPhotosPrimary(albumUrl, displayName, profileUrl, requestId, d
         profileUrl,
         requestId,
         debug,
-      });
+      };
+      sendToPanel(panelView);
       const existing = await getSession();
       if (!isActiveRequest(requestId)) return 'stale';
       await storeSession({
@@ -362,6 +442,9 @@ async function loadPhotosPrimary(albumUrl, displayName, profileUrl, requestId, d
         albumUrl,
         requestId,
         status: 'complete',
+        photos,
+        debug,
+        panelView,
       });
       return true;
     }
@@ -458,7 +541,14 @@ async function handleOpenProfilePhotos(message, sender) {
 
     scheduleRequestTimeout(requestId, session, profileUrl);
 
-    const resolved = await resolveProfilePhotosAlbumUrl(profileUrl, { signal });
+    const resolved = await resolveProfilePhotosAlbumUrl(profileUrl, {
+      signal,
+      onProgress: (progressDebug) => {
+        session.debug = progressDebug;
+        sendDebugToPanel(progressDebug, requestId);
+        storeSession({ ...session, debug: progressDebug }).catch(() => {});
+      },
+    });
     if (!isActiveRequest(requestId)) return;
 
     sendDebugToPanel(resolved.debug, requestId);
@@ -468,15 +558,16 @@ async function handleOpenProfilePhotos(message, sender) {
 
     if (resolved.needsIframeResolve || !resolved.albumUrl) {
       clearRequestTimeout(requestId);
-      sendToPanel({
+      const panelView = {
         type: MSG.RESOLVE_IN_IFRAME,
         profileUrl: resolved.profileUrl,
         resolveUrl: getPhotosAlbumsPageUrl(resolved.profileUrl),
         displayName: session.displayName,
         requestId,
         debug: resolved.debug,
-      });
-      await storeSession({ ...session, status: 'resolving' });
+      };
+      sendToPanel(panelView);
+      await storeSession({ ...session, status: 'resolving', panelView });
       scheduleRequestTimeout(requestId, session, resolved.profileUrl);
       return;
     }
@@ -490,7 +581,11 @@ async function handleOpenProfilePhotos(message, sender) {
       resolved.profileUrl,
       requestId,
       resolved.debug,
-      signal
+      signal,
+      {
+        html: resolved.albumHtml,
+        photos: resolved.preloadedPhotos,
+      }
     );
 
     if (!isActiveRequest(requestId) || gridResult === 'stale') return;
@@ -511,7 +606,7 @@ async function handleOpenProfilePhotos(message, sender) {
     }
 
     clearRequestTimeout(requestId);
-    sendToPanel({
+    const panelView = {
       type: MSG.LOAD_ALBUM,
       albumUrl: resolved.albumUrl,
       displayName: session.displayName,
@@ -519,8 +614,9 @@ async function handleOpenProfilePhotos(message, sender) {
       mode: 'iframe',
       requestId,
       debug: resolved.debug,
-    });
-    await storeSession({ ...session, status: 'iframe' });
+    };
+    sendToPanel(panelView);
+    await storeSession({ ...session, status: 'iframe', panelView });
   } catch (error) {
     if (!isActiveRequest(requestId)) return;
     if (error?.name === 'AbortError') return;
@@ -609,14 +705,15 @@ async function handleAlbumFound(message) {
   }
 
   clearRequestTimeout(requestId);
-  sendToPanel({
+  const panelView = {
     type: MSG.LOAD_ALBUM,
     albumUrl,
     displayName,
     profileUrl,
     mode: 'iframe',
     requestId,
-  });
+  };
+  sendToPanel(panelView);
   await storeSession({
     ...session,
     albumUrl,
@@ -624,6 +721,7 @@ async function handleAlbumFound(message) {
     displayName,
     requestId,
     status: 'iframe',
+    panelView,
   });
 }
 

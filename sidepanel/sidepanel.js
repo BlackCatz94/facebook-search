@@ -14,7 +14,7 @@ const MSG = {
 };
 
 const IFRAME_TIMEOUT_MS = 8000;
-const LOADING_WATCHDOG_MS = 40000;
+const LOADING_WATCHDOG_MS = 80000;
 
 const els = {
   displayName: document.getElementById('display-name'),
@@ -48,6 +48,7 @@ const state = {
   resolveMode: false,
   requestId: 0,
   loadingWatchdog: null,
+  hasRestoredView: false,
 };
 
 let lastHandledMessageKey = '';
@@ -84,6 +85,7 @@ function connectPanelPort() {
     panelPort.onDisconnect.addListener(() => {
       panelPortConnected = false;
       panelPort = null;
+      lastHandledMessageKey = '';
       window.setTimeout(connectPanelPort, 300);
     });
 
@@ -131,6 +133,7 @@ function resetPanelState(message, requestId) {
   state.profileUrl = null;
   state.albumUrl = null;
   state.displayName = 'Profile photos';
+  state.hasRestoredView = false;
   if (requestId != null) {
     state.requestId = requestId;
   }
@@ -169,6 +172,12 @@ function renderDebug(debug) {
   if (debug.profilePath) lines.push(`profilePath: ${debug.profilePath}`);
   if (debug.albumsPageUrl) lines.push(`albumsPageUrl: ${debug.albumsPageUrl}`);
   if (debug.chosenAlbumUrl) lines.push(`chosenAlbumUrl: ${debug.chosenAlbumUrl}`);
+  if (debug.fetchMs != null) lines.push(`fetchMs: ${debug.fetchMs}`);
+  if (debug.pagination) {
+    lines.push(
+      `pagination: embedded=${debug.pagination.embeddedPhotoCount ?? '?'}, hasNextPage=${debug.pagination.hasNextPage}, cursor=${debug.pagination.endCursor ? 'yes' : 'no'}, pagesFetched=${debug.pagination.pagesFetched ?? 0}${debug.pagination.docId ? `, docId=${debug.pagination.docId}` : ''}`
+    );
+  }
 
   if (debug.candidates?.length) {
     lines.push('', 'candidates:');
@@ -190,7 +199,26 @@ function renderDebug(debug) {
   els.debugPanel.classList.remove('is-collapsed');
 }
 
+function markViewRestored() {
+  state.hasRestoredView = true;
+}
+
+function isShowingResultsView() {
+  return (
+    !els.gridView.classList.contains('hidden') ||
+    !els.iframeView.classList.contains('hidden') ||
+    !els.error.classList.contains('hidden') ||
+    !els.loading.classList.contains('hidden')
+  );
+}
+
+function showWelcomeIfIdle() {
+  if (state.hasRestoredView || isShowingResultsView()) return;
+  showWelcome();
+}
+
 function showWelcome() {
+  markViewRestored();
   clearIframeTimer();
   clearLoadingWatchdog();
   hideAllViews();
@@ -200,6 +228,7 @@ function showWelcome() {
 }
 
 function showLoading() {
+  markViewRestored();
   clearIframeTimer();
   state.resolveMode = false;
   els.fbFrame.src = 'about:blank';
@@ -209,6 +238,7 @@ function showLoading() {
 }
 
 function showError(message, url) {
+  markViewRestored();
   clearIframeTimer();
   clearLoadingWatchdog();
   state.resolveMode = false;
@@ -219,6 +249,7 @@ function showError(message, url) {
 }
 
 function showGrid(photos) {
+  markViewRestored();
   clearIframeTimer();
   clearLoadingWatchdog();
   state.resolveMode = false;
@@ -245,6 +276,7 @@ function showGrid(photos) {
 }
 
 function showIframe(albumUrl, options = {}) {
+  markViewRestored();
   clearIframeTimer();
   clearLoadingWatchdog();
   hideAllViews();
@@ -364,6 +396,7 @@ function handleMessage(message) {
       break;
 
     case MSG.SHOW_WELCOME:
+      if (state.hasRestoredView || isShowingResultsView()) break;
       showWelcome();
       break;
 
@@ -441,4 +474,4 @@ document.addEventListener('keydown', (event) => {
 });
 
 connectPanelPort();
-showWelcome();
+window.setTimeout(showWelcomeIfIdle, 800);

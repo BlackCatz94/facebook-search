@@ -3,6 +3,9 @@ import {
   getPhotosAlbumsPageUrls,
   getProfilePath,
   normalizeProfileUrl,
+  shouldTryHtmlGraphqlFallback,
+  shouldTryProfilePhotosFallback,
+  tabGraphqlPaginationSucceeded,
 } from '../lib/profile-resolver.js';
 import assert from 'node:assert';
 
@@ -20,5 +23,32 @@ assert.deepStrictEqual(
 );
 
 assert.strictEqual(getProfilePath('https://www.facebook.com/reel/?s=tab'), null);
+
+const tabSuccess = { source: 'page-graphql', pagesFetched: 2, hasNextPage: false, endCursor: 'cursor' };
+assert.equal(tabGraphqlPaginationSucceeded(tabSuccess), true);
+assert.equal(
+  shouldTryHtmlGraphqlFallback({
+    photosCount: 24,
+    pagination: { hasNextPage: false, endCursor: 'cursor' },
+    tabPagination: tabSuccess,
+  }),
+  false
+);
+assert.equal(
+  shouldTryProfilePhotosFallback({
+    photosCount: 24,
+    pagination: { hasNextPage: false, endCursor: 'cursor' },
+    tabPagination: tabSuccess,
+  }),
+  false
+);
+assert.equal(
+  shouldTryHtmlGraphqlFallback({
+    photosCount: 9,
+    pagination: { hasNextPage: true, endCursor: 'cursor' },
+    tabPagination: null,
+  }),
+  true
+);
 
 console.log('profile-resolver tests passed');
