@@ -1,5 +1,13 @@
 {
   "name": "facebook-search-helper",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.js",
+    "test": "node test/profile-resolver.test.js && node test/album-pagination.test.js && node test/photo-parser.test.js && node test/verify-extension.test.js"
+  },
+  "devDependencies": {
+    "archiver": "^7.0.1",
+    "javascript-obfuscator": "^4.1.1"
+  }
 }
