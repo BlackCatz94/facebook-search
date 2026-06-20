@@ -333,33 +333,71 @@ body {
 .debug-panel {
   border-top: 1px solid var(--border);
   background: #111;
-  max-height: 180px;
-  overflow: auto;
-  flex-shrink: 0;
-}
-
-.debug-panel.is-collapsed {
-  max-height: 36px;
-  overflow: hidden;
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  z-index: 2;
 }
 
 .debug-panel__header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
+  width: 100%;
   padding: 8px 12px;
   font-size: 12px;
   color: var(--text);
-  border-bottom: 1px solid var(--border);
-  position: sticky;
-  top: 0;
+  border: none;
+  border-bottom: 1px solid transparent;
   background: #111;
+  cursor: pointer;
+  text-align: left;
+  flex-shrink: 0;
+}
+
+.debug-panel__header:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.debug-panel:not(.is-collapsed) .debug-panel__header {
+  border-bottom-color: var(--border);
+}
+
+.debug-panel__title {
+  flex-shrink: 0;
 }
 
 .debug-panel__status {
   color: var(--muted);
   font-size: 11px;
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
+}
+
+.debug-panel__chevron {
+  color: var(--muted);
+  font-size: 12px;
+  transition: transform 0.15s ease;
+  flex-shrink: 0;
+}
+
+.debug-panel:not(.is-collapsed) .debug-panel__chevron {
+  transform: rotate(180deg);
+}
+
+.debug-panel__body {
+  overflow: auto;
+  max-height: min(40vh, 220px);
+  min-height: 0;
+}
+
+.debug-panel.is-collapsed .debug-panel__body {
+  display: none;
 }
 
 .debug-panel__content {

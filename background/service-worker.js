@@ -8,11 +8,10 @@ import {
   parseAlbumPhotos,
   resolveProfilePhotosAlbumUrl,
 } from '../lib/profile-resolver.js';
-import { closeWarmPaginationTab, isHelperPaginationTab } from '../lib/tab-album-pagination.js';
+import { closeWarmPaginationTab } from '../lib/tab-album-pagination.js';
 import {
   resolveAlbumUrlInHiddenTab,
   settleTabResolveWaiter,
-  isHelperResolverTab,
   isTabResolveFinished,
 } from '../lib/tab-album-resolver.js';
 
@@ -25,6 +24,7 @@ let nextPanelTabId = 1;
 let nextRequestId = 0;
 const profileJobs = new Map();
 const requestTimeouts = new Map();
+let activePanelTabId = null;
 
 const PANEL_STATE_MESSAGE_TYPES = new Set([
   MSG.TAB_OPEN,
@@ -110,27 +110,6 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (changeInfo.status === 'complete' || changeInfo.url) {
     await enableSidePanelForTab(tabId);
   }
-});
-
-chrome.tabs.onActivated.addListener(({ tabId }) => {
-  handleTabContextChange(tabId).catch((error) => {
-    console.warn('[FB Search Helper] handleTabContextChange failed:', error);
-  });
-});
-
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  if (!changeInfo.url) return;
-  if (isHelperPaginationTab(tabId) || isHelperResolverTab(tabId)) return;
-
-  const session = await getSession();
-  if (!session?.searchTabId || tabId !== session.searchTabId) return;
-  if (!session.tabs?.some((t) => isInProgressStatus(t.status))) return;
-  if (isPeopleSearchUrl(tab.url)) return;
-
-  await resetExtensionState({
-    panelMessage:
-      'Loading was cancelled because the search tab navigated away. Click Show photo profiles again.',
-  });
 });
 
 chrome.action.onClicked.addListener(async (tab) => {
@@ -228,7 +207,21 @@ function abortAllJobs() {
   }
 }
 
-async function persistSessionFromJobs(activePanelTabId, searchTabId) {
+function ensureJobAbort(job) {
+  if (!job?.abort || job.abort.signal.aborted) {
+    createJobAbortController(job.panelTabId);
+  }
+  return job.abort?.signal;
+}
+
+async function persistSessionFromJobs(searchTabId) {
+  const session = await getSession();
+  const resolvedSearchTabId = searchTabId ?? session?.searchTabId ?? null;
+  const resolvedActiveTabId =
+    activePanelTabId ??
+    session?.activePanelTabId ??
+    (profileJobs.size > 0 ? [...profileJobs.keys()][profileJobs.size - 1] : null);
+
   const tabs = [];
   for (const [panelTabId, job] of profileJobs.entries()) {
     tabs.push({
@@ -250,8 +243,8 @@ async function persistSessionFromJobs(activePanelTabId, searchTabId) {
 
   await chrome.storage.session.set({
     fbSearchHelperSession: {
-      searchTabId,
-      activePanelTabId,
+      searchTabId: resolvedSearchTabId,
+      activePanelTabId: resolvedActiveTabId,
       tabs,
     },
   });
@@ -337,7 +330,7 @@ async function failJob(job, error, profileUrl) {
     debug: job.debug,
   });
 
-  await persistSessionFromJobs(job.panelTabId, job.searchTabId);
+  await persistSessionFromJobs(job.searchTabId);
 }
 
 function scheduleRequestTimeout(job) {
@@ -363,6 +356,7 @@ async function resetExtensionState({ notifyPanel = true, panelMessage = null } =
   requestTimeouts.clear();
 
   await chrome.storage.session.remove('fbSearchHelperSession');
+  activePanelTabId = null;
 
   if (notifyPanel) {
     sendToPanel({
@@ -372,30 +366,54 @@ async function resetExtensionState({ notifyPanel = true, panelMessage = null } =
   }
 }
 
-async function handleTabContextChange(activeTabId) {
-  if (isHelperPaginationTab(activeTabId) || isHelperResolverTab(activeTabId)) return;
-
-  const session = await getSession();
-  if (!session?.searchTabId) return;
-  if (!session.tabs?.some((t) => isInProgressStatus(t.status))) return;
-  if (activeTabId === session.searchTabId) return;
-
-  await resetExtensionState({
-    panelMessage:
-      'Loading was cancelled because you switched tabs. Click Show photo profiles again.',
-  });
+function jobToTabRecord(job) {
+  return {
+    panelTabId: job.panelTabId,
+    requestId: job.requestId,
+    profileUrl: job.profileUrl,
+    displayName: job.displayName,
+    previewAvatar: job.previewAvatar,
+    status: job.status,
+    photos: job.photos || [],
+    albumUrl: job.albumUrl,
+    debug: job.debug,
+    error: job.error,
+    photoLimitReached: job.photoLimitReached,
+    progressStage: job.progressStage,
+    progressDetail: job.progressDetail,
+  };
 }
 
 function findExistingTab(session, profileUrl) {
-  if (!session?.tabs?.length) return null;
   const normalized = normalizeProfileUrl(profileUrl);
+
+  for (const job of profileJobs.values()) {
+    if (normalizeProfileUrl(job.profileUrl) === normalized) {
+      return jobToTabRecord(job);
+    }
+  }
+
+  if (!session?.tabs?.length) return null;
   return session.tabs.find((tab) => normalizeProfileUrl(tab.profileUrl) === normalized) || null;
+}
+
+function isLiveJob(job) {
+  return Boolean(job?.abort && !job.abort.signal.aborted);
 }
 
 function restoreJobsFromSession(session) {
   if (!session?.tabs?.length) return;
 
+  if (session.activePanelTabId) {
+    activePanelTabId = session.activePanelTabId;
+  }
+
   for (const tab of session.tabs) {
+    const live = profileJobs.get(tab.panelTabId);
+    if (isLiveJob(live)) {
+      continue;
+    }
+
     profileJobs.set(tab.panelTabId, {
       panelTabId: tab.panelTabId,
       requestId: tab.requestId,
@@ -450,7 +468,7 @@ function buildRestoreMessages(session) {
 
 async function loadPhotosPrimary(job, albumUrl, preloaded = {}) {
   const loadStartedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
-  const { signal } = job.abort;
+  const signal = ensureJobAbort(job);
 
   try {
     let html = preloaded.html || null;
@@ -497,7 +515,7 @@ async function loadPhotosPrimary(job, albumUrl, preloaded = {}) {
         photoLimitReached: Boolean(job.photoLimitReached || job.debug?.photoLimitReached),
       });
       logProfileLoaded(job);
-      await persistSessionFromJobs(job.panelTabId, job.searchTabId);
+      await persistSessionFromJobs(job.searchTabId);
       return true;
     }
   } catch (error) {
@@ -551,7 +569,7 @@ function openSidePanelImmediately(tabId) {
 }
 
 function buildResolverOptions(job) {
-  const signal = job.abort.signal;
+  const signal = ensureJobAbort(job);
 
   return {
     signal,
@@ -559,7 +577,7 @@ function buildResolverOptions(job) {
       job.debug = progressDebug;
       sendDebugToPanel(progressDebug, job.panelTabId, job.requestId);
       sendProgressUpdate(job);
-      persistSessionFromJobs(job.panelTabId, job.searchTabId).catch(() => {});
+      persistSessionFromJobs(job.searchTabId).catch(() => {});
     },
     onPartialPhotos: (photos) => {
       if (!photos?.length) return;
@@ -578,6 +596,7 @@ function buildResolverOptions(job) {
 }
 
 async function runProfileJob(job) {
+  ensureJobAbort(job);
   scheduleRequestTimeout(job);
 
   try {
@@ -600,18 +619,18 @@ async function runProfileJob(job) {
     let preloaded = {};
     if (resolved.needsIframeResolve || !resolved.albumUrl) {
       job.status = 'resolving';
-      await persistSessionFromJobs(job.panelTabId, job.searchTabId);
+      await persistSessionFromJobs(job.searchTabId);
 
       const tabResolved = await resolveAlbumUrlInHiddenTab({
         profileUrl: resolved.profileUrl,
         requestId: job.requestId,
-        signal: job.abort.signal,
+        signal: ensureJobAbort(job),
         debug: resolved.debug,
         onProgress: (progressDebug) => {
           job.debug = progressDebug;
           sendDebugToPanel(progressDebug, job.panelTabId, job.requestId);
           sendProgressUpdate(job);
-          persistSessionFromJobs(job.panelTabId, job.searchTabId).catch(() => {});
+          persistSessionFromJobs(job.searchTabId).catch(() => {});
         },
       });
       if (!isActiveJob(job.panelTabId, job.requestId)) return;
@@ -634,7 +653,7 @@ async function runProfileJob(job) {
       job.status = 'loading_photos';
     }
 
-    await persistSessionFromJobs(job.panelTabId, job.searchTabId);
+    await persistSessionFromJobs(job.searchTabId);
 
     const gridResult = await loadPhotosPrimary(job, resolved.albumUrl, preloaded);
     if (!isActiveJob(job.panelTabId, job.requestId) || gridResult === 'stale') return;
@@ -664,7 +683,7 @@ async function runProfileJob(job) {
       requestId: job.requestId,
       debug: resolved.debug,
     });
-    await persistSessionFromJobs(job.panelTabId, job.searchTabId);
+    await persistSessionFromJobs(job.searchTabId);
   } catch (error) {
     if (!isActiveJob(job.panelTabId, job.requestId)) return;
     if (error?.name === 'AbortError') return;
@@ -672,6 +691,65 @@ async function runProfileJob(job) {
     console.error('[FB Search Helper] Failed to resolve profile photos:', error);
     await failJob(job, error.message || 'Could not load profile photos', job.profileUrl);
   }
+}
+
+async function resumeProfileJob(tabRecord, searchTabId, previewAvatar) {
+  const requestId = allocateRequestId();
+  const job = {
+    panelTabId: tabRecord.panelTabId,
+    requestId,
+    profileUrl: tabRecord.profileUrl,
+    displayName: tabRecord.displayName || 'Profile',
+    previewAvatar: previewAvatar || tabRecord.previewAvatar || null,
+    searchTabId,
+    status: tabRecord.status === 'resolving' ? 'resolving' : 'loading_photos',
+    photos: tabRecord.photos || [],
+    albumUrl: tabRecord.albumUrl || null,
+    debug: tabRecord.debug || {
+      profileUrl: tabRecord.profileUrl,
+      steps: ['resuming profile load after service worker restart'],
+    },
+    error: null,
+    photoLimitReached: Boolean(tabRecord.photoLimitReached),
+    progressStage: tabRecord.progressStage,
+    progressDetail: tabRecord.progressDetail,
+    abort: null,
+  };
+
+  profileJobs.set(job.panelTabId, job);
+  createJobAbortController(job.panelTabId);
+
+  await enableSidePanelForTab(searchTabId);
+
+  sendToPanel({
+    type: MSG.TAB_OPEN,
+    panelTabId: job.panelTabId,
+    requestId: job.requestId,
+    profileUrl: job.profileUrl,
+    displayName: job.displayName,
+    previewAvatar: job.previewAvatar,
+    status: 'loading',
+    debug: job.debug,
+  });
+
+  if (job.photos.length > 0) {
+    sendPartialPhotos(job, job.photos, { complete: false });
+  }
+
+  sendToPanel({
+    type: MSG.TAB_FOCUS,
+    panelTabId: job.panelTabId,
+    requestId: job.requestId,
+  });
+
+  sendProgressUpdate(job);
+  await persistSessionFromJobs(searchTabId);
+
+  runProfileJob(job).catch((error) => {
+    console.error('[FB Search Helper] resumeProfileJob failed:', error);
+  });
+
+  return { panelTabId: job.panelTabId, requestId: job.requestId };
 }
 
 async function handleOpenProfilePhotos(message, sender) {
@@ -705,8 +783,6 @@ async function handleOpenProfilePhotos(message, sender) {
     return { panelTabId, requestId };
   }
 
-  restoreJobsFromSession(existingSession);
-
   const existingTab = findExistingTab(existingSession, normalizedUrl);
   if (existingTab?.status === 'complete') {
     sendToPanel({
@@ -737,16 +813,23 @@ async function handleOpenProfilePhotos(message, sender) {
       panelTabId: existingTab.panelTabId,
       requestId: existingTab.requestId,
     });
+    activePanelTabId = existingTab.panelTabId;
     return { panelTabId: existingTab.panelTabId, requestId: existingTab.requestId };
   }
 
   if (existingTab && isInProgressStatus(existingTab.status)) {
-    sendToPanel({
-      type: MSG.TAB_FOCUS,
-      panelTabId: existingTab.panelTabId,
-      requestId: existingTab.requestId,
-    });
-    return { panelTabId: existingTab.panelTabId, requestId: existingTab.requestId };
+    const liveJob = profileJobs.get(existingTab.panelTabId);
+    if (isLiveJob(liveJob)) {
+      sendToPanel({
+        type: MSG.TAB_FOCUS,
+        panelTabId: existingTab.panelTabId,
+        requestId: existingTab.requestId,
+      });
+      return { panelTabId: existingTab.panelTabId, requestId: existingTab.requestId };
+    }
+
+    activePanelTabId = existingTab.panelTabId;
+    return resumeProfileJob(existingTab, searchTabId, previewAvatar);
   }
 
   const panelTabId = allocatePanelTabId();
@@ -770,6 +853,7 @@ async function handleOpenProfilePhotos(message, sender) {
 
   profileJobs.set(panelTabId, job);
   createJobAbortController(panelTabId);
+  activePanelTabId = panelTabId;
 
   await enableSidePanelForTab(searchTabId);
 
@@ -785,7 +869,7 @@ async function handleOpenProfilePhotos(message, sender) {
   });
 
   sendProgressUpdate(job);
-  await persistSessionFromJobs(panelTabId, searchTabId);
+  await persistSessionFromJobs(searchTabId);
 
   runProfileJob(job).catch((error) => {
     console.error('[FB Search Helper] runProfileJob failed:', error);
@@ -802,7 +886,8 @@ async function handleTabClose(panelTabId) {
 
   session.tabs = session.tabs.filter((tab) => tab.panelTabId !== panelTabId);
   if (session.activePanelTabId === panelTabId) {
-    session.activePanelTabId = session.tabs[session.tabs.length - 1]?.panelTabId || null;
+    activePanelTabId = session.tabs[session.tabs.length - 1]?.panelTabId || null;
+    session.activePanelTabId = activePanelTabId;
   }
 
   if (session.tabs.length === 0) {
@@ -813,8 +898,14 @@ async function handleTabClose(panelTabId) {
 }
 
 async function handleTabActivate(panelTabId) {
+  activePanelTabId = panelTabId;
+
   const session = await getSession();
-  if (!session) return;
+  if (!session) {
+    await persistSessionFromJobs(null);
+    return;
+  }
+
   session.activePanelTabId = panelTabId;
   await chrome.storage.session.set({ fbSearchHelperSession: session });
 }
@@ -846,7 +937,7 @@ async function handleResolveFailed(message) {
     debug: job.debug,
   });
 
-  await persistSessionFromJobs(job.panelTabId, job.searchTabId);
+  await persistSessionFromJobs(job.searchTabId);
 }
 
 async function handleAlbumFound(message) {
@@ -869,7 +960,7 @@ async function handleAlbumFound(message) {
   job.displayName = message.displayName || job.displayName;
   job.status = 'loading_photos';
 
-  await persistSessionFromJobs(job.panelTabId, job.searchTabId);
+  await persistSessionFromJobs(job.searchTabId);
 
   const gridResult = await loadPhotosPrimary(job, albumUrl);
   if (!isActiveJob(job.panelTabId, job.requestId) || gridResult === 'stale') return;
@@ -898,7 +989,7 @@ async function handleAlbumFound(message) {
     panelTabId: job.panelTabId,
     requestId: job.requestId,
   });
-  await persistSessionFromJobs(job.panelTabId, job.searchTabId);
+  await persistSessionFromJobs(job.searchTabId);
 }
 
 chrome.runtime.onConnect.addListener((port) => {

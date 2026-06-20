@@ -18,6 +18,7 @@ const els = {
   lightboxImg: document.getElementById('lightbox-img'),
   lightboxClose: document.getElementById('lightbox-close'),
   debugPanel: document.getElementById('debug-panel'),
+  debugPanelToggle: document.getElementById('debug-panel-toggle'),
   debugContent: document.getElementById('debug-content'),
 };
 
@@ -289,6 +290,20 @@ function setPaneView(tab, viewName) {
   grid.classList.toggle('hidden', viewName !== 'grid');
   iframe.classList.toggle('hidden', viewName !== 'iframe');
   progress.classList.toggle('hidden', viewName !== 'grid' || !tab.loading);
+}
+
+function updateTabProgress(tab, stage, detail) {
+  tab.progressStage = stage;
+  tab.progressDetail = detail || '';
+
+  const statusEl = tab.pane.querySelector('.tab-pane__status');
+  const progressEl = tab.pane.querySelector('.tab-pane__progress');
+  if (statusEl) statusEl.textContent = stage;
+  if (progressEl) progressEl.textContent = detail || '';
+
+  if (state.activePanelTabId === tab.panelTabId) {
+    syncHeaderFromTab(tab);
+  }
 }
 
 function showTabLoading(tab, stage, detail) {
@@ -606,6 +621,19 @@ function renderDebug(debug) {
   els.debugStatus.textContent = debug.chosenAlbumUrl ? 'Album resolved' : 'Resolving…';
 }
 
+function isDebugPanelCollapsed() {
+  return els.debugPanel.classList.contains('is-collapsed');
+}
+
+function setDebugPanelCollapsed(collapsed) {
+  els.debugPanel.classList.toggle('is-collapsed', collapsed);
+  els.debugPanelToggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+}
+
+function toggleDebugPanel() {
+  setDebugPanelCollapsed(!isDebugPanelCollapsed());
+}
+
 function openLightbox(url) {
   els.lightboxImg.src = url;
   els.lightbox.classList.remove('hidden');
@@ -649,10 +677,12 @@ function handleMessage(message) {
     case MSG.PROGRESS_UPDATE: {
       const tab = state.tabs.get(message.panelTabId);
       if (!tab) break;
-      tab.progressStage = message.stage;
-      tab.progressDetail = message.detail || '';
-      if (tab.status !== 'complete' && tab.status !== 'failed') {
+      if (tab.photos.length > 0 && tab.status !== 'failed') {
+        updateTabProgress(tab, message.stage, message.detail);
+      } else if (tab.status !== 'complete' && tab.status !== 'failed') {
         showTabLoading(tab, message.stage, message.detail);
+      } else {
+        updateTabProgress(tab, message.stage, message.detail);
       }
       break;
     }
@@ -737,9 +767,8 @@ els.openTabBtn.addEventListener('click', () => {
   openInTab(tab.albumUrl);
 });
 
-els.debugToggleBtn.addEventListener('click', () => {
-  els.debugPanel.classList.toggle('is-collapsed');
-});
+els.debugToggleBtn.addEventListener('click', toggleDebugPanel);
+els.debugPanelToggle.addEventListener('click', toggleDebugPanel);
 
 els.resetBtn.addEventListener('click', () => {
   resetAllTabs(null);

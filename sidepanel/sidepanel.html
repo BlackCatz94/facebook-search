@@ -46,11 +46,20 @@
     </main>
 
     <footer id="debug-panel" class="debug-panel is-collapsed">
-      <div class="debug-panel__header">
-        <strong>Debug info</strong>
+      <button
+        type="button"
+        id="debug-panel-toggle"
+        class="debug-panel__header"
+        aria-expanded="false"
+        aria-controls="debug-content"
+      >
+        <strong class="debug-panel__title">Debug info</strong>
         <span id="debug-status" class="debug-panel__status">Waiting for action…</span>
+        <span class="debug-panel__chevron" aria-hidden="true">▾</span>
+      </button>
+      <div id="debug-panel-body" class="debug-panel__body">
+        <pre id="debug-content" class="debug-panel__content">Click "Show photo profiles" on a search result to see resolved URLs here.</pre>
       </div>
-      <pre id="debug-content" class="debug-panel__content">Click "Show photo profiles" on a search result to see resolved URLs here.</pre>
     </footer>
 
     <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true">
