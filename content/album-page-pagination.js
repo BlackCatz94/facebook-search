@@ -2,7 +2,8 @@
   const GRAPHQL_URL = 'https://www.facebook.com/api/graphql/';
   const PAGE_SIZE = 8;
   const LEGACY_ALBUM_PAGE_SIZE = 14;
-  const MAX_PAGES = 8;
+  const MAX_PAGES = 30;
+  const MAX_DOM_SCROLL_ROUNDS = 30;
   const FETCH_TIMEOUT_MS = 8000;
   const DEADLINE_MS = 40000;
 
@@ -865,7 +866,7 @@
   async function scrollCollectPhotos(maxPhotos, steps, deadlineAt) {
     let photos = collectDomPhotos();
     let stableRounds = 0;
-    const maxScrolls = 18;
+    const maxScrolls = MAX_DOM_SCROLL_ROUNDS;
     const container = getScrollContainer();
 
     function clickLoadMore() {
@@ -930,6 +931,7 @@
     collectionId,
     initialCursor,
     maxPhotos,
+    maxPages: pageLimit,
     photos,
     deadlineAt,
     steps,
@@ -954,7 +956,7 @@
       let hasNextPage = true;
       let pagesFetched = 0;
 
-      while (hasNextPage && attemptPhotos.length < maxPhotos && pagesFetched < MAX_PAGES) {
+      while (hasNextPage && attemptPhotos.length < maxPhotos && pagesFetched < pageLimit) {
         if (Date.now() >= deadlineAt) break;
 
         let responseText;
@@ -1011,6 +1013,7 @@
     albumUrl,
     initialCursor,
     maxPhotos,
+    maxPages: pageLimit,
     photos,
     deadlineAt,
     steps,
@@ -1053,7 +1056,7 @@
           `page try docId=${docCandidate.docId} query=${queryName || 'unknown'} vars=${variableIndex} (${docCandidate.reason})`
         );
 
-        while (hasNextPage && attemptPhotos.length < maxPhotos && pagesFetched < MAX_PAGES) {
+        while (hasNextPage && attemptPhotos.length < maxPhotos && pagesFetched < pageLimit) {
           if (Date.now() >= deadlineAt) break;
 
           let responseText;
@@ -1121,7 +1124,8 @@
       albumUrl = location.href,
       initialPhotos = [],
       initialCursor = null,
-      maxPhotos = 40,
+      maxPhotos = 200,
+      maxPages = MAX_PAGES,
       prefetchedHtml = '',
       docCandidates: prefetchedDocCandidates = [],
     } = options || {};
@@ -1229,6 +1233,7 @@
         collectionId,
         initialCursor,
         maxPhotos,
+        maxPages,
         photos,
         deadlineAt,
         steps,
@@ -1251,6 +1256,7 @@
         albumUrl,
         initialCursor,
         maxPhotos,
+        maxPages,
         photos,
         deadlineAt,
         steps,

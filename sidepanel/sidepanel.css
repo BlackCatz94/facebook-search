@@ -95,6 +95,160 @@ body {
   flex-direction: column;
 }
 
+.tab-bar {
+  display: flex;
+  gap: 4px;
+  padding: 6px 8px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  flex-shrink: 0;
+}
+
+.tab-bar__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 160px;
+  padding: 4px 6px 4px 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  flex-shrink: 0;
+  font: inherit;
+}
+
+.tab-bar__tab:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.tab-bar__tab.is-active {
+  border-color: var(--accent);
+  background: rgba(45, 136, 255, 0.12);
+}
+
+.tab-bar__avatar {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.tab-bar__label {
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 80px;
+}
+
+.tab-bar__status {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.tab-bar__status--loading {
+  background: var(--accent);
+  animation: pulse 1s ease-in-out infinite;
+}
+
+.tab-bar__status--error {
+  background: var(--danger);
+}
+
+.tab-bar__status--ready {
+  background: #31a24c;
+}
+
+@keyframes pulse {
+  0%,
+  100% {
+    opacity: 0.4;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.tab-bar__close {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 14px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.tab-bar__close:hover {
+  color: var(--text);
+}
+
+.tab-panes {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+
+.tab-pane {
+  display: none;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.tab-pane.is-active {
+  display: flex;
+}
+
+.tab-pane .state,
+.tab-pane .grid-view,
+.tab-pane .iframe-view {
+  flex: 1;
+  min-height: 0;
+}
+
+.load-progress {
+  height: 3px;
+  background: var(--border);
+  flex-shrink: 0;
+}
+
+.load-progress__bar {
+  height: 100%;
+  width: 30%;
+  background: var(--accent);
+  animation: indeterminate 1.2s ease-in-out infinite;
+}
+
+@keyframes indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+
+.tab-pane__progress {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.photo-limit-badge {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 4px 8px;
+  text-align: center;
+}
+
 .state {
   display: flex;
   flex-direction: column;

@@ -1,17 +1,4 @@
-const MSG = {
-  OPEN_PROFILE_PHOTOS: 'OPEN_PROFILE_PHOTOS',
-  PHOTOS_LOADED: 'PHOTOS_LOADED',
-  LOAD_ALBUM: 'LOAD_ALBUM',
-  OPEN_IN_TAB: 'OPEN_IN_TAB',
-  RESOLVE_FAILED: 'RESOLVE_FAILED',
-  ALBUM_FOUND: 'ALBUM_FOUND',
-  RESOLVE_IN_IFRAME: 'RESOLVE_IN_IFRAME',
-  PANEL_READY: 'PANEL_READY',
-  GET_SESSION: 'GET_SESSION',
-  SHOW_WELCOME: 'SHOW_WELCOME',
-  DEBUG_INFO: 'DEBUG_INFO',
-  RESET_EXTENSION: 'RESET_EXTENSION',
-};
+import { MSG } from '../lib/messaging.js';
 
 const IFRAME_TIMEOUT_MS = 8000;
 const LOADING_WATCHDOG_MS = 80000;
@@ -19,20 +6,14 @@ const LOADING_WATCHDOG_MS = 80000;
 const els = {
   displayName: document.getElementById('display-name'),
   photoCount: document.getElementById('photo-count'),
-  loading: document.getElementById('loading'),
-  error: document.getElementById('error'),
+  headerAvatar: document.getElementById('header-avatar'),
   welcome: document.getElementById('welcome'),
-  errorMessage: document.getElementById('error-message'),
-  gridView: document.getElementById('grid-view'),
-  photoGrid: document.getElementById('photo-grid'),
-  iframeView: document.getElementById('iframe-view'),
-  fbFrame: document.getElementById('fb-frame'),
+  tabBar: document.getElementById('tab-bar'),
+  tabPanes: document.getElementById('tab-panes'),
   openTabBtn: document.getElementById('open-tab-btn'),
   resetBtn: document.getElementById('reset-btn'),
   debugToggleBtn: document.getElementById('debug-toggle-btn'),
   debugStatus: document.getElementById('debug-status'),
-  errorOpenTab: document.getElementById('error-open-tab'),
-  retryBtn: document.getElementById('retry-btn'),
   lightbox: document.getElementById('lightbox'),
   lightboxImg: document.getElementById('lightbox-img'),
   lightboxClose: document.getElementById('lightbox-close'),
@@ -41,38 +22,23 @@ const els = {
 };
 
 const state = {
-  displayName: 'Profile photos',
-  profileUrl: null,
-  albumUrl: null,
-  iframeTimer: null,
-  resolveMode: false,
-  requestId: 0,
-  loadingWatchdog: null,
+  tabs: new Map(),
+  activePanelTabId: null,
   hasRestoredView: false,
 };
 
-let lastHandledMessageKey = '';
-
-function shouldHandle(message) {
-  if (
-    message.type === MSG.RESET_EXTENSION ||
-    message.type === MSG.SHOW_WELCOME ||
-    message.type === MSG.OPEN_PROFILE_PHOTOS
-  ) {
-    return true;
-  }
-  if (message.requestId == null) return true;
-  return message.requestId >= state.requestId;
-}
-
-function markRequest(message) {
-  if (message.requestId != null) {
-    state.requestId = message.requestId;
-  }
-}
-
 let panelPort = null;
 let panelPortConnected = false;
+
+function truncateLabel(name) {
+  const text = (name || 'Profile').trim();
+  return text.length > 14 ? `${text.slice(0, 12)}…` : text;
+}
+
+function getActiveTab() {
+  if (!state.activePanelTabId) return null;
+  return state.tabs.get(state.activePanelTabId) || null;
+}
 
 function connectPanelPort() {
   if (panelPortConnected && panelPort) return;
@@ -85,12 +51,11 @@ function connectPanelPort() {
     panelPort.onDisconnect.addListener(() => {
       panelPortConnected = false;
       panelPort = null;
-      lastHandledMessageKey = '';
       window.setTimeout(connectPanelPort, 300);
     });
 
     panelPort.postMessage({ type: MSG.PANEL_READY });
-  } catch (error) {
+  } catch {
     panelPortConnected = false;
     panelPort = null;
     window.setTimeout(connectPanelPort, 300);
@@ -102,66 +67,503 @@ chrome.runtime.onMessage.addListener((message) => {
   return false;
 });
 
-function clearLoadingWatchdog() {
-  if (state.loadingWatchdog) {
-    window.clearTimeout(state.loadingWatchdog);
-    state.loadingWatchdog = null;
+function createTabPane(panelTabId) {
+  const pane = document.createElement('div');
+  pane.className = 'tab-pane';
+  pane.dataset.panelTabId = panelTabId;
+
+  pane.innerHTML = `
+    <div class="load-progress hidden"><div class="load-progress__bar"></div></div>
+    <div class="state state--loading">
+      <div class="spinner"></div>
+      <p class="tab-pane__status">Loading profile photos…</p>
+      <p class="tab-pane__progress"></p>
+    </div>
+    <div class="state state--error hidden">
+      <p class="error-message">Could not load photos in panel.</p>
+      <button type="button" class="btn btn--primary error-open-tab">Open in new tab</button>
+      <button type="button" class="btn btn--secondary retry-btn">Retry</button>
+    </div>
+    <div class="grid-view hidden">
+      <p class="photo-limit-badge hidden"></p>
+      <div class="photo-grid"></div>
+    </div>
+    <div class="iframe-view hidden">
+      <iframe title="Facebook profile photos" allow="fullscreen" referrerpolicy="no-referrer-when-downgrade"></iframe>
+    </div>
+  `;
+
+  const retryBtn = pane.querySelector('.retry-btn');
+  retryBtn.addEventListener('click', () => {
+    const tab = state.tabs.get(panelTabId);
+    if (!tab?.profileUrl) return;
+    chrome.runtime.sendMessage({
+      type: MSG.OPEN_PROFILE_PHOTOS,
+      profileUrl: tab.profileUrl,
+      displayName: tab.displayName,
+      previewAvatar: tab.previewAvatar,
+    });
+  });
+
+  const errorOpenTab = pane.querySelector('.error-open-tab');
+  errorOpenTab.addEventListener('click', () => {
+    const tab = state.tabs.get(panelTabId);
+    openInTab(tab?.albumUrl || tab?.profileUrl);
+  });
+
+  const iframe = pane.querySelector('iframe');
+  iframe.addEventListener('load', () => {
+    const tab = state.tabs.get(panelTabId);
+    if (tab?.iframeTimer && !tab.resolveMode) {
+      window.clearTimeout(tab.iframeTimer);
+      tab.iframeTimer = null;
+    }
+  });
+
+  els.tabPanes.appendChild(pane);
+  return pane;
+}
+
+function createTabBarItem(panelTabId, displayName, previewAvatar) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'tab-bar__tab';
+  button.dataset.panelTabId = panelTabId;
+
+  const avatar = document.createElement('img');
+  avatar.className = 'tab-bar__avatar';
+  avatar.src = previewAvatar || '../icons/icon48.png';
+  avatar.alt = '';
+
+  const label = document.createElement('span');
+  label.className = 'tab-bar__label';
+  label.textContent = truncateLabel(displayName);
+
+  const status = document.createElement('span');
+  status.className = 'tab-bar__status tab-bar__status--loading';
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'tab-bar__close';
+  closeBtn.setAttribute('aria-label', 'Close tab');
+  closeBtn.textContent = '×';
+  closeBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    closeTab(panelTabId);
+  });
+
+  button.appendChild(avatar);
+  button.appendChild(label);
+  button.appendChild(status);
+  button.appendChild(closeBtn);
+
+  button.addEventListener('click', () => {
+    activateTab(panelTabId, { notifyServiceWorker: true });
+  });
+
+  els.tabBar.appendChild(button);
+  return button;
+}
+
+function ensureTabRecord(panelTabId, data = {}) {
+  if (!state.tabs.has(panelTabId)) {
+    const pane = createTabPane(panelTabId);
+    const barItem = createTabBarItem(panelTabId, data.displayName, data.previewAvatar);
+    state.tabs.set(panelTabId, {
+      panelTabId,
+      displayName: data.displayName || 'Profile',
+      profileUrl: data.profileUrl || null,
+      previewAvatar: data.previewAvatar || null,
+      albumUrl: data.albumUrl || null,
+      requestId: data.requestId ?? null,
+      status: data.status || 'loading',
+      photos: data.photos || [],
+      debug: data.debug || null,
+      error: data.error || null,
+      photoLimitReached: Boolean(data.photoLimitReached),
+      progressStage: data.progressStage || 'Loading profile photos…',
+      progressDetail: data.progressDetail || '',
+      loading: data.status !== 'complete' && data.status !== 'failed' && data.status !== 'iframe',
+      pane,
+      barItem,
+      iframeTimer: null,
+      loadingWatchdog: null,
+      resolveMode: false,
+      seenPhotoUrls: new Set(),
+    });
+  }
+
+  return state.tabs.get(panelTabId);
+}
+
+function updateTabBarStatus(tab) {
+  const statusEl = tab.barItem.querySelector('.tab-bar__status');
+  statusEl.className = 'tab-bar__status';
+  if (tab.status === 'failed') {
+    statusEl.classList.add('tab-bar__status--error');
+  } else if (tab.status === 'complete' || tab.status === 'iframe') {
+    statusEl.classList.add('tab-bar__status--ready');
+  } else {
+    statusEl.classList.add('tab-bar__status--loading');
   }
 }
 
-function startLoadingWatchdog() {
-  clearLoadingWatchdog();
-  const expectedRequestId = state.requestId;
+function showWelcome() {
+  els.welcome.classList.remove('hidden');
+  els.tabBar.classList.add('hidden');
+  els.tabPanes.classList.add('hidden');
+  els.displayName.textContent = 'Facebook Search Helper';
+  els.photoCount.textContent = 'Waiting for a search result';
+  els.headerAvatar.src = '../icons/icon48.png';
+}
 
-  state.loadingWatchdog = window.setTimeout(() => {
-    if (state.requestId !== expectedRequestId) return;
-    if (els.loading.classList.contains('hidden')) return;
+function hideWelcome() {
+  els.welcome.classList.add('hidden');
+  els.tabBar.classList.remove('hidden');
+  els.tabPanes.classList.remove('hidden');
+}
 
-    showError(
-      'Loading timed out. Click Retry or choose another profile.',
-      state.profileUrl
-    );
+function activateTab(panelTabId, { notifyServiceWorker = false } = {}) {
+  if (!state.tabs.has(panelTabId)) return;
+
+  state.activePanelTabId = panelTabId;
+  state.hasRestoredView = true;
+
+  for (const [id, tab] of state.tabs.entries()) {
+    tab.pane.classList.toggle('is-active', id === panelTabId);
+    tab.barItem.classList.toggle('is-active', id === panelTabId);
+  }
+
+  hideWelcome();
+  syncHeaderFromTab(state.tabs.get(panelTabId));
+
+  if (notifyServiceWorker && panelPortConnected && panelPort) {
+    panelPort.postMessage({ type: MSG.TAB_ACTIVATE, panelTabId });
+  }
+}
+
+function syncHeaderFromTab(tab) {
+  if (!tab) return;
+  els.displayName.textContent = tab.displayName;
+  els.headerAvatar.src = tab.previewAvatar || '../icons/icon48.png';
+
+  if (tab.status === 'complete') {
+    const suffix = tab.photoLimitReached ? ' (limit reached)' : '';
+    els.photoCount.textContent = `${tab.photos.length} photo${tab.photos.length === 1 ? '' : 's'}${suffix}`;
+  } else if (tab.loading && tab.photos.length > 0) {
+    els.photoCount.textContent = `${tab.photos.length} photo${tab.photos.length === 1 ? '' : 's'} (loading…)`;
+  } else if (tab.status === 'failed') {
+    els.photoCount.textContent = '';
+  } else {
+    els.photoCount.textContent = tab.progressStage || 'Loading…';
+  }
+}
+
+function clearLoadingWatchdog(tab) {
+  if (tab.loadingWatchdog) {
+    window.clearTimeout(tab.loadingWatchdog);
+    tab.loadingWatchdog = null;
+  }
+}
+
+function startLoadingWatchdog(tab) {
+  clearLoadingWatchdog(tab);
+  const expectedRequestId = tab.requestId;
+
+  tab.loadingWatchdog = window.setTimeout(() => {
+    if (tab.requestId !== expectedRequestId) return;
+    if (tab.status === 'complete' || tab.status === 'failed') return;
+    showTabError(tab, 'Loading timed out. Click Retry or choose another profile.');
   }, LOADING_WATCHDOG_MS);
 }
 
-function resetPanelState(message, requestId) {
-  clearIframeTimer();
-  clearLoadingWatchdog();
-  closeLightbox();
+function setPaneView(tab, viewName) {
+  const loading = tab.pane.querySelector('.state--loading');
+  const error = tab.pane.querySelector('.state--error');
+  const grid = tab.pane.querySelector('.grid-view');
+  const iframe = tab.pane.querySelector('.iframe-view');
+  const progress = tab.pane.querySelector('.load-progress');
 
-  state.resolveMode = false;
-  state.profileUrl = null;
-  state.albumUrl = null;
-  state.displayName = 'Profile photos';
-  state.hasRestoredView = false;
-  if (requestId != null) {
-    state.requestId = requestId;
+  loading.classList.toggle('hidden', viewName !== 'loading');
+  error.classList.toggle('hidden', viewName !== 'error');
+  grid.classList.toggle('hidden', viewName !== 'grid');
+  iframe.classList.toggle('hidden', viewName !== 'iframe');
+  progress.classList.toggle('hidden', viewName !== 'grid' || !tab.loading);
+}
+
+function showTabLoading(tab, stage, detail) {
+  tab.status = 'loading';
+  tab.loading = true;
+  if (stage) tab.progressStage = stage;
+  if (detail) tab.progressDetail = detail;
+
+  setPaneView(tab, 'loading');
+  const statusEl = tab.pane.querySelector('.tab-pane__status');
+  const progressEl = tab.pane.querySelector('.tab-pane__progress');
+  statusEl.textContent = tab.progressStage || 'Loading profile photos…';
+  progressEl.textContent = tab.progressDetail || '';
+
+  updateTabBarStatus(tab);
+  if (state.activePanelTabId === tab.panelTabId) syncHeaderFromTab(tab);
+  startLoadingWatchdog(tab);
+}
+
+function showTabError(tab, message) {
+  clearLoadingWatchdog(tab);
+  tab.status = 'failed';
+  tab.loading = false;
+  tab.error = message;
+
+  setPaneView(tab, 'error');
+  tab.pane.querySelector('.error-message').textContent = message;
+
+  updateTabBarStatus(tab);
+  if (state.activePanelTabId === tab.panelTabId) syncHeaderFromTab(tab);
+}
+
+function appendPhotosToGrid(tab, photos, { replace = false } = {}) {
+  const grid = tab.pane.querySelector('.photo-grid');
+  if (replace) {
+    grid.innerHTML = '';
+    tab.seenPhotoUrls.clear();
   }
 
-  els.photoGrid.innerHTML = '';
-  els.fbFrame.src = 'about:blank';
-  els.photoCount.textContent = 'Waiting for a search result';
-  els.displayName.textContent = 'Facebook Search Helper';
-  els.debugContent.textContent =
-    'Extension reset. Click "Show photo profiles" on a search result to start again.';
+  for (const photo of photos) {
+    const key = photo.url || photo.thumb;
+    if (!key || tab.seenPhotoUrls.has(key)) continue;
+    tab.seenPhotoUrls.add(key);
 
-  hideAllViews();
-  els.welcome.classList.remove('hidden');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'photo-grid__item';
 
-  if (message) {
-    els.debugStatus.textContent = message;
-    els.debugPanel.classList.remove('is-collapsed');
+    const img = document.createElement('img');
+    img.src = photo.thumb || photo.url;
+    img.alt = `${tab.displayName} profile photo`;
+    img.loading = 'lazy';
+
+    button.appendChild(img);
+    button.addEventListener('click', () => openLightbox(photo.url));
+    grid.appendChild(button);
+  }
+
+  tab.photos = replace ? [...photos] : mergePhotosByUrl(tab.photos, photos);
+}
+
+function mergePhotosByUrl(existing, incoming) {
+  const map = new Map();
+  for (const photo of existing) {
+    const key = photo.url || photo.thumb;
+    if (key) map.set(key, photo);
+  }
+  for (const photo of incoming) {
+    const key = photo.url || photo.thumb;
+    if (key) map.set(key, photo);
+  }
+  return Array.from(map.values());
+}
+
+function showTabGrid(tab, { loading = false } = {}) {
+  clearLoadingWatchdog(tab);
+  setPaneView(tab, 'grid');
+
+  const limitBadge = tab.pane.querySelector('.photo-limit-badge');
+  if (tab.photoLimitReached) {
+    limitBadge.textContent = `${tab.photos.length}+ photos (limit reached)`;
+    limitBadge.classList.remove('hidden');
   } else {
-    els.debugStatus.textContent = 'Ready';
+    limitBadge.classList.add('hidden');
+  }
+
+  tab.loading = loading;
+  if (!loading && tab.status !== 'iframe') {
+    tab.status = 'complete';
+  }
+
+  updateTabBarStatus(tab);
+  if (state.activePanelTabId === tab.panelTabId) syncHeaderFromTab(tab);
+}
+
+function showTabIframe(tab, albumUrl, options = {}) {
+  clearLoadingWatchdog(tab);
+  tab.status = 'iframe';
+  tab.loading = false;
+  tab.albumUrl = albumUrl;
+  tab.resolveMode = Boolean(options.resolveMode);
+
+  setPaneView(tab, 'iframe');
+  const iframe = tab.pane.querySelector('iframe');
+  iframe.src = albumUrl;
+
+  const timeoutMs = tab.resolveMode ? 20000 : IFRAME_TIMEOUT_MS;
+  if (tab.iframeTimer) window.clearTimeout(tab.iframeTimer);
+  tab.iframeTimer = window.setTimeout(() => {
+    showTabError(tab, 'Could not load photos in panel.');
+  }, timeoutMs);
+
+  updateTabBarStatus(tab);
+  if (state.activePanelTabId === tab.panelTabId) syncHeaderFromTab(tab);
+}
+
+function openTab(message) {
+  const tab = ensureTabRecord(message.panelTabId, message);
+  tab.displayName = message.displayName || tab.displayName;
+  tab.profileUrl = message.profileUrl || tab.profileUrl;
+  tab.previewAvatar = message.previewAvatar || tab.previewAvatar;
+  tab.requestId = message.requestId ?? tab.requestId;
+  tab.debug = message.debug || tab.debug;
+
+  if (message.previewAvatar) {
+    tab.barItem.querySelector('.tab-bar__avatar').src = message.previewAvatar;
+  }
+  tab.barItem.querySelector('.tab-bar__label').textContent = truncateLabel(tab.displayName);
+
+  hideWelcome();
+  activateTab(message.panelTabId);
+
+  if (message.status === 'complete') {
+    renderDebug(tab.debug);
+    return;
+  }
+
+  showTabLoading(tab, 'Starting…', '');
+  renderDebug(tab.debug);
+}
+
+function handlePhotosPartial(message) {
+  const tab = ensureTabRecord(message.panelTabId, message);
+  tab.requestId = message.requestId ?? tab.requestId;
+  tab.displayName = message.displayName || tab.displayName;
+  tab.profileUrl = message.profileUrl || tab.profileUrl;
+  tab.albumUrl = message.albumUrl || tab.albumUrl;
+  tab.debug = message.debug || tab.debug;
+  tab.photoLimitReached = Boolean(message.photoLimitReached || tab.photoLimitReached);
+  tab.loading = message.loading !== false;
+
+  appendPhotosToGrid(tab, message.photos || [], { replace: false });
+  showTabGrid(tab, { loading: tab.loading });
+  renderDebug(tab.debug);
+}
+
+function handlePhotosLoaded(message) {
+  const tab = ensureTabRecord(message.panelTabId, message);
+  tab.requestId = message.requestId ?? tab.requestId;
+  tab.displayName = message.displayName || tab.displayName;
+  tab.profileUrl = message.profileUrl || tab.profileUrl;
+  tab.albumUrl = message.albumUrl || tab.albumUrl;
+  tab.debug = message.debug || tab.debug;
+  tab.photoLimitReached = Boolean(message.photoLimitReached || tab.photoLimitReached);
+  tab.loading = false;
+  tab.status = 'complete';
+
+  appendPhotosToGrid(tab, message.photos || [], { replace: true });
+  showTabGrid(tab, { loading: false });
+  renderDebug(tab.debug);
+}
+
+function closeTab(panelTabId) {
+  const tab = state.tabs.get(panelTabId);
+  if (!tab) return;
+
+  clearLoadingWatchdog(tab);
+  if (tab.iframeTimer) window.clearTimeout(tab.iframeTimer);
+
+  tab.pane.remove();
+  tab.barItem.remove();
+  state.tabs.delete(panelTabId);
+
+  if (panelPortConnected && panelPort) {
+    panelPort.postMessage({ type: MSG.TAB_CLOSE, panelTabId });
+  }
+
+  if (state.activePanelTabId === panelTabId) {
+    const remaining = [...state.tabs.keys()];
+    if (remaining.length > 0) {
+      activateTab(remaining[remaining.length - 1]);
+    } else {
+      state.activePanelTabId = null;
+      showWelcome();
+    }
   }
 }
 
-function hideAllViews() {
-  els.loading.classList.add('hidden');
-  els.error.classList.add('hidden');
-  els.gridView.classList.add('hidden');
-  els.iframeView.classList.add('hidden');
-  els.welcome.classList.add('hidden');
+function resetAllTabs(message) {
+  for (const panelTabId of [...state.tabs.keys()]) {
+    const tab = state.tabs.get(panelTabId);
+    clearLoadingWatchdog(tab);
+    if (tab?.iframeTimer) window.clearTimeout(tab.iframeTimer);
+  }
+
+  state.tabs.clear();
+  state.activePanelTabId = null;
+  state.hasRestoredView = false;
+  els.tabPanes.innerHTML = '';
+  els.tabBar.innerHTML = '';
+  closeLightbox();
+
+  els.debugContent.textContent =
+    message ||
+    'Extension reset. Click "Show photo profiles" on a search result to start again.';
+  els.debugStatus.textContent = message ? 'Reset' : 'Ready';
+
+  showWelcome();
+}
+
+function restoreTabs(message) {
+  resetAllTabs(null);
+  state.hasRestoredView = true;
+
+  for (const tabData of message.tabs || []) {
+    const tab = ensureTabRecord(tabData.panelTabId, tabData);
+    Object.assign(tab, {
+      displayName: tabData.displayName,
+      profileUrl: tabData.profileUrl,
+      previewAvatar: tabData.previewAvatar,
+      albumUrl: tabData.albumUrl,
+      requestId: tabData.requestId,
+      status: tabData.status,
+      photos: tabData.photos || [],
+      debug: tabData.debug,
+      error: tabData.error,
+      photoLimitReached: Boolean(tabData.photoLimitReached),
+      progressStage: tabData.progressStage,
+      progressDetail: tabData.progressDetail,
+      loading: isInProgressStatus(tabData.status),
+    });
+
+    tab.barItem.querySelector('.tab-bar__label').textContent = truncateLabel(tab.displayName);
+    if (tab.previewAvatar) {
+      tab.barItem.querySelector('.tab-bar__avatar').src = tab.previewAvatar;
+    }
+
+    if (tabData.status === 'complete') {
+      appendPhotosToGrid(tab, tabData.photos || [], { replace: true });
+      showTabGrid(tab, { loading: false });
+    } else if (tabData.status === 'failed') {
+      showTabError(tab, tabData.error || 'Could not load profile photos.');
+    } else if (tabData.status === 'iframe' && tabData.albumUrl) {
+      showTabIframe(tab, tabData.albumUrl);
+    } else if (tabData.photos?.length) {
+      appendPhotosToGrid(tab, tabData.photos, { replace: true });
+      showTabGrid(tab, { loading: isInProgressStatus(tabData.status) });
+    } else {
+      showTabLoading(tab, tabData.progressStage, tabData.progressDetail);
+    }
+  }
+
+  hideWelcome();
+  if (message.activePanelTabId && state.tabs.has(message.activePanelTabId)) {
+    activateTab(message.activePanelTabId);
+  } else if (message.tabs?.length) {
+    activateTab(message.tabs[message.tabs.length - 1].panelTabId);
+  }
+
+  const active = getActiveTab();
+  if (active?.debug) renderDebug(active.debug);
+}
+
+function isInProgressStatus(status) {
+  return status === 'loading' || status === 'loading_photos' || status === 'resolving';
 }
 
 function renderDebug(debug) {
@@ -173,6 +575,12 @@ function renderDebug(debug) {
   if (debug.albumsPageUrl) lines.push(`albumsPageUrl: ${debug.albumsPageUrl}`);
   if (debug.chosenAlbumUrl) lines.push(`chosenAlbumUrl: ${debug.chosenAlbumUrl}`);
   if (debug.fetchMs != null) lines.push(`fetchMs: ${debug.fetchMs}`);
+  if (debug.phases) {
+    lines.push('', 'phases:');
+    for (const [key, value] of Object.entries(debug.phases)) {
+      lines.push(`  ${key}: ${value}ms`);
+    }
+  }
   if (debug.pagination) {
     lines.push(
       `pagination: embedded=${debug.pagination.embeddedPhotoCount ?? '?'}, hasNextPage=${debug.pagination.hasNextPage}, cursor=${debug.pagination.endCursor ? 'yes' : 'no'}, pagesFetched=${debug.pagination.pagesFetched ?? 0}${debug.pagination.docId ? `, docId=${debug.pagination.docId}` : ''}`
@@ -196,109 +604,6 @@ function renderDebug(debug) {
 
   els.debugContent.textContent = lines.join('\n') || 'No debug details yet.';
   els.debugStatus.textContent = debug.chosenAlbumUrl ? 'Album resolved' : 'Resolving…';
-  els.debugPanel.classList.remove('is-collapsed');
-}
-
-function markViewRestored() {
-  state.hasRestoredView = true;
-}
-
-function isShowingResultsView() {
-  return (
-    !els.gridView.classList.contains('hidden') ||
-    !els.iframeView.classList.contains('hidden') ||
-    !els.error.classList.contains('hidden') ||
-    !els.loading.classList.contains('hidden')
-  );
-}
-
-function showWelcomeIfIdle() {
-  if (state.hasRestoredView || isShowingResultsView()) return;
-  showWelcome();
-}
-
-function showWelcome() {
-  markViewRestored();
-  clearIframeTimer();
-  clearLoadingWatchdog();
-  hideAllViews();
-  els.welcome.classList.remove('hidden');
-  els.displayName.textContent = 'Facebook Search Helper';
-  els.photoCount.textContent = 'Waiting for a search result';
-}
-
-function showLoading() {
-  markViewRestored();
-  clearIframeTimer();
-  state.resolveMode = false;
-  els.fbFrame.src = 'about:blank';
-  hideAllViews();
-  els.loading.classList.remove('hidden');
-  els.photoCount.textContent = '';
-  els.debugStatus.textContent = 'Loading…';
-  startLoadingWatchdog();
-}
-
-function showError(message, url) {
-  markViewRestored();
-  clearIframeTimer();
-  clearLoadingWatchdog();
-  state.resolveMode = false;
-  hideAllViews();
-  els.error.classList.remove('hidden');
-  els.errorMessage.textContent = message;
-  els.photoCount.textContent = '';
-  if (url) state.albumUrl = url;
-}
-
-function showGrid(photos) {
-  markViewRestored();
-  clearIframeTimer();
-  clearLoadingWatchdog();
-  state.resolveMode = false;
-  hideAllViews();
-  els.gridView.classList.remove('hidden');
-  els.photoGrid.innerHTML = '';
-
-  els.photoCount.textContent = `${photos.length} photo${photos.length === 1 ? '' : 's'}`;
-
-  for (const photo of photos) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'photo-grid__item';
-
-    const img = document.createElement('img');
-    img.src = photo.thumb || photo.url;
-    img.alt = `${state.displayName} profile photo`;
-    img.loading = 'lazy';
-
-    button.appendChild(img);
-    button.addEventListener('click', () => openLightbox(photo.url));
-    els.photoGrid.appendChild(button);
-  }
-}
-
-function showIframe(albumUrl, options = {}) {
-  markViewRestored();
-  clearIframeTimer();
-  clearLoadingWatchdog();
-  hideAllViews();
-  els.iframeView.classList.remove('hidden');
-  state.albumUrl = albumUrl;
-  state.resolveMode = Boolean(options.resolveMode);
-  els.fbFrame.src = albumUrl;
-
-  const timeoutMs = state.resolveMode ? 20000 : IFRAME_TIMEOUT_MS;
-  state.iframeTimer = window.setTimeout(() => {
-    showError('Could not load photos in panel.', state.profileUrl || albumUrl);
-  }, timeoutMs);
-}
-
-function clearIframeTimer() {
-  if (state.iframeTimer) {
-    window.clearTimeout(state.iframeTimer);
-    state.iframeTimer = null;
-  }
 }
 
 function openLightbox(url) {
@@ -312,14 +617,8 @@ function closeLightbox() {
 }
 
 function openInTab(url) {
-  const target = url || state.albumUrl || state.profileUrl;
-  if (!target) return;
-  chrome.tabs.create({ url: target });
-}
-
-function updateHeader(displayName) {
-  state.displayName = displayName || 'Profile photos';
-  els.displayName.textContent = state.displayName;
+  if (!url) return;
+  chrome.tabs.create({ url });
 }
 
 function appendResolverFlag(url, requestId) {
@@ -335,79 +634,91 @@ function appendResolverFlag(url, requestId) {
   }
 }
 
-function handleResolveInIframe(message) {
-  const resolveUrl = message.resolveUrl || message.profileUrl;
-  renderDebug(message.debug);
-  showIframe(appendResolverFlag(resolveUrl, message.requestId), { resolveMode: true });
-}
-
 function handleMessage(message) {
-  if (message.type !== MSG.DEBUG_INFO) {
-    const dedupeKey = `${message.type}:${message.requestId ?? 'none'}`;
-    if (dedupeKey === lastHandledMessageKey) return;
-    lastHandledMessageKey = dedupeKey;
-  }
-
-  if (!shouldHandle(message)) return;
-  markRequest(message);
-
   switch (message.type) {
-    case MSG.OPEN_PROFILE_PHOTOS:
-      updateHeader(message.displayName);
-      state.profileUrl = message.profileUrl;
-      state.albumUrl = null;
-      renderDebug(message.debug);
-      els.debugStatus.textContent = 'Loading…';
-      showLoading();
+    case MSG.TAB_OPEN:
+      openTab(message);
+      break;
+
+    case MSG.TAB_FOCUS:
+      if (state.tabs.has(message.panelTabId)) {
+        activateTab(message.panelTabId);
+      }
+      break;
+
+    case MSG.PROGRESS_UPDATE: {
+      const tab = state.tabs.get(message.panelTabId);
+      if (!tab) break;
+      tab.progressStage = message.stage;
+      tab.progressDetail = message.detail || '';
+      if (tab.status !== 'complete' && tab.status !== 'failed') {
+        showTabLoading(tab, message.stage, message.detail);
+      }
+      break;
+    }
+
+    case MSG.PHOTOS_PARTIAL:
+      handlePhotosPartial(message);
       break;
 
     case MSG.PHOTOS_LOADED:
-      updateHeader(message.displayName);
-      state.profileUrl = message.profileUrl;
-      state.albumUrl = message.albumUrl;
-      showGrid(message.photos || []);
-      renderDebug(message.debug);
+      handlePhotosLoaded(message);
       break;
 
-    case MSG.LOAD_ALBUM:
-      updateHeader(message.displayName);
-      state.profileUrl = message.profileUrl;
-      state.albumUrl = message.albumUrl;
-      showIframe(message.albumUrl);
-      renderDebug(message.debug);
+    case MSG.LOAD_ALBUM: {
+      const tab = ensureTabRecord(message.panelTabId, message);
+      tab.displayName = message.displayName || tab.displayName;
+      tab.profileUrl = message.profileUrl || tab.profileUrl;
+      tab.albumUrl = message.albumUrl;
+      tab.debug = message.debug || tab.debug;
+      activateTab(message.panelTabId);
+      showTabIframe(tab, message.albumUrl);
+      renderDebug(tab.debug);
       break;
+    }
 
-    case MSG.RESOLVE_IN_IFRAME:
-      updateHeader(message.displayName);
-      state.profileUrl = message.profileUrl;
-      renderDebug(message.debug);
-      els.debugStatus.textContent = 'Resolving…';
-      showLoading();
+    case MSG.RESOLVE_IN_IFRAME: {
+      const tab = ensureTabRecord(message.panelTabId, message);
+      const resolveUrl = message.resolveUrl || message.profileUrl;
+      tab.debug = message.debug || tab.debug;
+      activateTab(message.panelTabId);
+      showTabIframe(tab, appendResolverFlag(resolveUrl, message.requestId), { resolveMode: true });
+      renderDebug(tab.debug);
       break;
+    }
 
-    case MSG.RESOLVE_FAILED:
-      updateHeader(message.displayName);
-      state.profileUrl = message.profileUrl;
-      renderDebug(message.debug);
-      showError(message.error || 'Could not load profile photos.', message.profileUrl);
+    case MSG.RESOLVE_FAILED: {
+      const tab = ensureTabRecord(message.panelTabId, message);
+      tab.displayName = message.displayName || tab.displayName;
+      tab.profileUrl = message.profileUrl || tab.profileUrl;
+      tab.debug = message.debug || tab.debug;
+      activateTab(message.panelTabId);
+      showTabError(tab, message.error || 'Could not load profile photos.');
+      renderDebug(tab.debug);
       break;
+    }
 
-    case MSG.OPEN_IN_TAB:
-      showError(message.reason || 'Could not load photos in panel.', message.url);
+    case MSG.DEBUG_INFO: {
+      const tab = message.panelTabId ? state.tabs.get(message.panelTabId) : getActiveTab();
+      if (tab) tab.debug = message.debug;
+      if (!message.panelTabId || state.activePanelTabId === message.panelTabId) {
+        renderDebug(message.debug);
+      }
       break;
+    }
 
-    case MSG.DEBUG_INFO:
-      renderDebug(message.debug);
+    case MSG.RESTORE_TABS:
+      restoreTabs(message);
       break;
 
     case MSG.SHOW_WELCOME:
-      if (state.hasRestoredView || isShowingResultsView()) break;
-      showWelcome();
+      if (!state.hasRestoredView && state.tabs.size === 0) {
+        showWelcome();
+      }
       break;
 
     case MSG.RESET_EXTENSION:
-      lastHandledMessageKey = '';
-      resetPanelState(message.message, message.requestId);
+      resetAllTabs(message.message);
       break;
 
     default:
@@ -415,58 +726,33 @@ function handleMessage(message) {
   }
 }
 
-els.fbFrame.addEventListener('load', () => {
-  if (!state.resolveMode) {
-    clearIframeTimer();
-  }
-});
-
 els.openTabBtn.addEventListener('click', () => {
-  if (!state.albumUrl) {
-    showError('Album URL not resolved yet. Check debug info at the bottom.', state.profileUrl);
-    els.debugPanel.classList.remove('is-collapsed');
+  const tab = getActiveTab();
+  if (!tab?.albumUrl) {
+    if (tab?.profileUrl) {
+      openInTab(tab.profileUrl);
+    }
     return;
   }
-  openInTab(state.albumUrl);
+  openInTab(tab.albumUrl);
 });
 
 els.debugToggleBtn.addEventListener('click', () => {
   els.debugPanel.classList.toggle('is-collapsed');
 });
+
 els.resetBtn.addEventListener('click', () => {
-  lastHandledMessageKey = '';
-  resetPanelState(null, state.requestId + 1);
+  resetAllTabs(null);
 
   const notifyReset = () => {
     if (panelPortConnected && panelPort) {
       panelPort.postMessage({ type: MSG.RESET_EXTENSION });
       return;
     }
-
-    chrome.runtime.sendMessage({ type: MSG.RESET_EXTENSION }, (response) => {
-      if (chrome.runtime.lastError) {
-        console.warn('[FB Search Helper]', chrome.runtime.lastError.message);
-        return;
-      }
-
-      if (response?.requestId != null) {
-        state.requestId = response.requestId;
-      }
-    });
+    chrome.runtime.sendMessage({ type: MSG.RESET_EXTENSION });
   };
 
   notifyReset();
-});
-els.errorOpenTab.addEventListener('click', () => openInTab(state.albumUrl || state.profileUrl));
-els.retryBtn.addEventListener('click', () => {
-  if (state.profileUrl) {
-    showLoading();
-    chrome.runtime.sendMessage({
-      type: MSG.OPEN_PROFILE_PHOTOS,
-      profileUrl: state.profileUrl,
-      displayName: state.displayName,
-    });
-  }
 });
 
 els.lightboxClose.addEventListener('click', closeLightbox);
@@ -479,4 +765,8 @@ document.addEventListener('keydown', (event) => {
 });
 
 connectPanelPort();
-window.setTimeout(showWelcomeIfIdle, 800);
+window.setTimeout(() => {
+  if (!state.hasRestoredView && state.tabs.size === 0) {
+    showWelcome();
+  }
+}, 800);

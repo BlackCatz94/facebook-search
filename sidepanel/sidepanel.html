@@ -9,7 +9,7 @@
   <body>
     <header class="panel-header">
       <div class="panel-header__info">
-        <img class="panel-header__icon" src="../icons/icon48.png" alt="" />
+        <img id="header-avatar" class="panel-header__icon" src="../icons/icon48.png" alt="" />
         <div>
           <h1 id="display-name" class="panel-header__title">Profile photos</h1>
           <p id="photo-count" class="panel-header__subtitle"></p>
@@ -26,8 +26,10 @@
       </button>
     </header>
 
+    <nav id="tab-bar" class="tab-bar hidden" aria-label="Profile tabs"></nav>
+
     <main class="panel-main">
-      <div id="welcome" class="state state--welcome hidden">
+      <div id="welcome" class="state state--welcome">
         <h2 class="welcome__title">Facebook Search Helper</h2>
         <p class="welcome__text">
           On the people search page, click <strong>Show photo profiles</strong> next to any result
@@ -40,32 +42,10 @@
         </ol>
       </div>
 
-      <div id="loading" class="state state--loading hidden">
-        <div class="spinner"></div>
-        <p>Loading profile photos…</p>
-      </div>
-
-      <div id="error" class="state state--error hidden">
-        <p id="error-message">Could not load photos in panel.</p>
-        <button id="error-open-tab" class="btn btn--primary">Open in new tab</button>
-        <button id="retry-btn" class="btn btn--secondary">Retry</button>
-      </div>
-
-      <div id="grid-view" class="grid-view hidden">
-        <div id="photo-grid" class="photo-grid"></div>
-      </div>
-
-      <div id="iframe-view" class="iframe-view hidden">
-        <iframe
-          id="fb-frame"
-          title="Facebook profile photos"
-          allow="fullscreen"
-          referrerpolicy="no-referrer-when-downgrade"
-        ></iframe>
-      </div>
+      <div id="tab-panes" class="tab-panes hidden"></div>
     </main>
 
-    <footer id="debug-panel" class="debug-panel">
+    <footer id="debug-panel" class="debug-panel is-collapsed">
       <div class="debug-panel__header">
         <strong>Debug info</strong>
         <span id="debug-status" class="debug-panel__status">Waiting for action…</span>

@@ -152,6 +152,27 @@
     return profileLink.textContent.trim() || 'Profile';
   }
 
+  function extractPreviewAvatar(card, profileLink) {
+    const img =
+      profileLink.querySelector('img') ||
+      card.querySelector('a[href] img') ||
+      card.querySelector('image') ||
+      card.querySelector('img');
+
+    if (img?.src) return img.src;
+
+    const svgImage = profileLink.querySelector('image');
+    if (svgImage) {
+      const href =
+        svgImage.getAttribute('xlink:href') ||
+        svgImage.getAttribute('href') ||
+        svgImage.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
+      if (href) return href;
+    }
+
+    return null;
+  }
+
   function isFriendActionButton(node) {
     const text = (node.textContent || '').toLowerCase();
     return (
@@ -257,6 +278,7 @@
 
     const profileUrl = normalizeProfileUrl(profileLink.href);
     const displayName = extractDisplayName(card, profileLink);
+    const previewAvatar = extractPreviewAvatar(card, profileLink);
     const friendContainer = findFriendActionContainer(card);
 
     const wrapper = document.createElement('div');
@@ -278,6 +300,7 @@
           type: 'OPEN_PROFILE_PHOTOS',
           profileUrl,
           displayName,
+          previewAvatar,
         },
         () => {
           if (chrome.runtime.lastError) {
