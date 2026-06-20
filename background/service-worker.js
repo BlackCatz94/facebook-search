@@ -222,10 +222,15 @@ async function persistSessionFromJobs(searchTabId) {
     session?.activePanelTabId ??
     (profileJobs.size > 0 ? [...profileJobs.keys()][profileJobs.size - 1] : null);
 
-  const tabs = [];
-  for (const [panelTabId, job] of profileJobs.entries()) {
-    tabs.push({
-      panelTabId,
+  const tabById = new Map();
+
+  for (const tab of session?.tabs ?? []) {
+    tabById.set(tab.panelTabId, tab);
+  }
+
+  for (const job of profileJobs.values()) {
+    tabById.set(job.panelTabId, {
+      panelTabId: job.panelTabId,
       profileUrl: job.profileUrl,
       displayName: job.displayName,
       previewAvatar: job.previewAvatar || null,
@@ -245,7 +250,7 @@ async function persistSessionFromJobs(searchTabId) {
     fbSearchHelperSession: {
       searchTabId: resolvedSearchTabId,
       activePanelTabId: resolvedActiveTabId,
-      tabs,
+      tabs: [...tabById.values()],
     },
   });
 }
@@ -363,6 +368,53 @@ async function resetExtensionState({ notifyPanel = true, panelMessage = null } =
       type: MSG.RESET_EXTENSION,
       message: panelMessage,
     });
+  }
+}
+
+function tabRecordToJob(tabRecord, searchTabId) {
+  const existing = profileJobs.get(tabRecord.panelTabId);
+  return {
+    panelTabId: tabRecord.panelTabId,
+    requestId: tabRecord.requestId,
+    profileUrl: tabRecord.profileUrl,
+    displayName: tabRecord.displayName || 'Profile',
+    previewAvatar: tabRecord.previewAvatar || null,
+    searchTabId,
+    status: tabRecord.status,
+    photos: tabRecord.photos || [],
+    albumUrl: tabRecord.albumUrl || null,
+    debug: tabRecord.debug || null,
+    error: tabRecord.error || null,
+    photoLimitReached: Boolean(tabRecord.photoLimitReached),
+    progressStage: tabRecord.progressStage || null,
+    progressDetail: tabRecord.progressDetail || null,
+    abort: existing?.abort && !existing.abort.signal.aborted ? existing.abort : null,
+  };
+}
+
+function upsertJobFromTabRecord(tabRecord, searchTabId) {
+  const job = tabRecordToJob(tabRecord, searchTabId);
+  profileJobs.set(tabRecord.panelTabId, job);
+  return job;
+}
+
+function restartStaleProfileJob(job) {
+  if (!job || isLiveJob(job)) return;
+  ensureJobAbort(job);
+  scheduleRequestTimeout(job);
+  runProfileJob(job).catch((error) => {
+    console.error('[FB Search Helper] restartStaleProfileJob failed:', error);
+  });
+}
+
+function resumeStaleInProgressJobs(session) {
+  if (!session?.tabs?.length) return;
+
+  for (const tab of session.tabs) {
+    if (!isInProgressStatus(tab.status)) continue;
+    const job = profileJobs.get(tab.panelTabId);
+    if (!job || isLiveJob(job)) continue;
+    restartStaleProfileJob(job);
   }
 }
 
@@ -695,26 +747,19 @@ async function runProfileJob(job) {
 
 async function resumeProfileJob(tabRecord, searchTabId, previewAvatar) {
   const requestId = allocateRequestId();
-  const job = {
-    panelTabId: tabRecord.panelTabId,
-    requestId,
-    profileUrl: tabRecord.profileUrl,
-    displayName: tabRecord.displayName || 'Profile',
-    previewAvatar: previewAvatar || tabRecord.previewAvatar || null,
-    searchTabId,
-    status: tabRecord.status === 'resolving' ? 'resolving' : 'loading_photos',
-    photos: tabRecord.photos || [],
-    albumUrl: tabRecord.albumUrl || null,
-    debug: tabRecord.debug || {
-      profileUrl: tabRecord.profileUrl,
-      steps: ['resuming profile load after service worker restart'],
+  const job = tabRecordToJob(
+    {
+      ...tabRecord,
+      requestId,
+      previewAvatar: previewAvatar || tabRecord.previewAvatar || null,
+      status: tabRecord.status === 'resolving' ? 'resolving' : 'loading_photos',
+      debug: tabRecord.debug || {
+        profileUrl: tabRecord.profileUrl,
+        steps: ['resuming profile load after service worker restart'],
+      },
     },
-    error: null,
-    photoLimitReached: Boolean(tabRecord.photoLimitReached),
-    progressStage: tabRecord.progressStage,
-    progressDetail: tabRecord.progressDetail,
-    abort: null,
-  };
+    searchTabId
+  );
 
   profileJobs.set(job.panelTabId, job);
   createJobAbortController(job.panelTabId);
@@ -814,6 +859,8 @@ async function handleOpenProfilePhotos(message, sender) {
       requestId: existingTab.requestId,
     });
     activePanelTabId = existingTab.panelTabId;
+    upsertJobFromTabRecord(existingTab, searchTabId);
+    await persistSessionFromJobs(searchTabId);
     return { panelTabId: existingTab.panelTabId, requestId: existingTab.requestId };
   }
 
@@ -1009,6 +1056,7 @@ chrome.runtime.onConnect.addListener((port) => {
 
       if (restoreMessage) {
         port.postMessage(restoreMessage);
+        resumeStaleInProgressJobs(session);
         return;
       }
 
