@@ -285,6 +285,51 @@ body {
   line-height: 1.6;
 }
 
+.welcome__links {
+  margin: 16px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.welcome__links-sep {
+  margin: 0 6px;
+}
+
+.welcome__link,
+.panel-footer__link {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.welcome__link:hover,
+.panel-footer__link:hover {
+  text-decoration: underline;
+}
+
+.panel-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.panel-footer__sep {
+  color: var(--muted);
+}
+
+.panel-footer__link {
+  color: var(--muted);
+}
+
+.panel-footer__link:hover {
+  color: var(--accent);
+}
+
 .spinner {
   width: 28px;
   height: 28px;

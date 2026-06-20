@@ -2,6 +2,12 @@
   "name": "facebook-search-helper",
   "private": true,
   "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BlackCatz94/facebook-search.git"
+  },
+  "author": "BlackCatz94 (https://github.com/BlackCatz94)",
   "scripts": {
     "build": "node scripts/build.js",
     "test": "node test/profile-resolver.test.js && node test/album-pagination.test.js && node test/photo-parser.test.js && node test/verify-extension.test.js"

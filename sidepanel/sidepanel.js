@@ -1,4 +1,9 @@
 import { MSG } from '../lib/messaging.js';
+import {
+  AUTHOR_GITHUB_HANDLE,
+  AUTHOR_GITHUB_URL,
+  REPO_URL,
+} from '../lib/repo-links.js';
 
 const IFRAME_TIMEOUT_MS = 8000;
 const LOADING_WATCHDOG_MS = 80000;
@@ -20,6 +25,10 @@ const els = {
   debugPanel: document.getElementById('debug-panel'),
   debugPanelToggle: document.getElementById('debug-panel-toggle'),
   debugContent: document.getElementById('debug-content'),
+  repoLink: document.getElementById('repo-link'),
+  authorLink: document.getElementById('author-link'),
+  footerRepoLink: document.getElementById('footer-repo-link'),
+  footerAuthorLink: document.getElementById('footer-author-link'),
 };
 
 const state = {
@@ -39,6 +48,21 @@ function truncateLabel(name) {
 function getActiveTab() {
   if (!state.activePanelTabId) return null;
   return state.tabs.get(state.activePanelTabId) || null;
+}
+
+function wireGithubLinks() {
+  const links = [
+    [els.repoLink, REPO_URL],
+    [els.authorLink, AUTHOR_GITHUB_URL],
+    [els.footerRepoLink, REPO_URL],
+    [els.footerAuthorLink, AUTHOR_GITHUB_URL],
+  ];
+  for (const [el, url] of links) {
+    if (!el) continue;
+    el.href = url;
+  }
+  if (els.authorLink) els.authorLink.textContent = `@${AUTHOR_GITHUB_HANDLE}`;
+  if (els.footerAuthorLink) els.footerAuthorLink.textContent = `@${AUTHOR_GITHUB_HANDLE}`;
 }
 
 function connectPanelPort() {
@@ -794,6 +818,7 @@ document.addEventListener('keydown', (event) => {
 });
 
 connectPanelPort();
+wireGithubLinks();
 window.setTimeout(() => {
   if (!state.hasRestoredView && state.tabs.size === 0) {
     showWelcome();
